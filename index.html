@@ -538,7 +538,8 @@ function speak(text, onStart, onEnd){
   if(usVoice) u.voice = usVoice;
   if(onStart) u.onstart = onStart;
   if(onEnd) u.onend = onEnd;
-  speechSynthesis.speak(u);
+  /* cancel 後稍等一下再播，避免部分瀏覽器把這句吃掉 */
+  setTimeout(()=>speechSynthesis.speak(u), 60);
 }
 /* 依序播放一組發音選項（聽發音選中文時，播放 3 個選項的英文發音） */
 function speakSequence(words, onEach, onDone){
@@ -594,7 +595,7 @@ document.querySelectorAll("nav.tabs button").forEach(btn=>{
     if(activeTab === "quiz" && quizMode === "free" && !quizCurrent) newQuiz();
     else if(activeTab === "quiz" && quizMode === "free" && quizCurrent && !quizAnswered){
       if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
-      else if(settings.autoSpeak) speak(quizCurrent.word.w);
+      else speak(quizCurrent.word.w);
     }
     if(activeTab === "quiz" && quizMode === "orchard" && !session) renderOrchard();
     if(activeTab === "cards") autoSpeakCurrent();
@@ -757,7 +758,7 @@ function newQuiz(){
   /* 圖卡一出現就自動播放發音（跟單字卡一樣）；
      看中文選發音題則自動依序播放 3 個選項的發音 */
   if(qtype === "zh2listen") playPronunciationOptions(options, "#quizOptions");
-  else if(settings.autoSpeak) speak(word.w);
+  else speak(word.w);   /* 英文題目一出現就自動發音，再選中文意思 */
 }
 $("reviewLearnedToggle").addEventListener("change", newQuiz);
 function answerQuiz(btn, opt){
@@ -1097,7 +1098,7 @@ function renderStep(){
     }
   });
   body.appendChild(grid);
-  if(step.qtype === "listen") speak(w.w);
+  if(step.qtype === "listen" || step.qtype === "en2zh") speak(w.w);   /* 英文題目一出現就自動發音，再選中文意思 */
   else if(step.qtype === "zh2listen") playPronunciationOptions(options, "#sessionOptions");
 }
 function makeSessionOptions(word, qtype, level){
