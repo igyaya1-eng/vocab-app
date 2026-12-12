@@ -105,6 +105,9 @@
   .option.correct{background:var(--green-soft);border-color:var(--green);font-weight:700}
   .option.wrong{background:var(--red-soft);border-color:var(--red)}
   .option:disabled{cursor:default;opacity:.92}
+  .option-row{display:flex;gap:10px;align-items:center}
+  .option.playing{background:var(--amber-soft);border-color:var(--amber);font-weight:700}
+  .option-row .option{flex:1}
   .feedback{min-height:30px;margin-top:18px;font-size:17px;font-weight:700}
   .feedback.ok{color:var(--green)} .feedback.no{color:var(--red)}
   .quiz-actions{display:flex;gap:12px;justify-content:center;flex-wrap:wrap;margin-top:8px}
@@ -135,6 +138,10 @@
   .plot-words{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:16px}
   .plot-words span{background:#f7f3e7;border:1px solid var(--line);border-radius:999px;padding:4px 13px;font-size:15px}
   .plot-words span.mastered{opacity:.55;text-decoration:line-through}
+  .plot-words button{background:#f7f3e7;border:1px solid var(--line);border-radius:999px;
+    padding:5px 14px;font-size:15px;cursor:pointer;font-family:inherit;color:var(--ink)}
+  .plot-words button:hover{border-color:var(--green)}
+  .plot-words button.mastered{opacity:.55;text-decoration:line-through;background:var(--green-soft)}
   .session-card{background:var(--card);border:1px solid var(--line);border-radius:24px;
     box-shadow:var(--shadow);max-width:640px;margin:0 auto;padding:28px 24px;text-align:center}
   .session-phase{color:var(--green-dark);font-weight:800;font-size:16px}
@@ -320,6 +327,9 @@
 
     <!-- 自由測驗（原本的四選一） -->
     <div id="freeQuizArea" style="display:none">
+      <div class="controls">
+        <label><input type="checkbox" id="reviewLearnedToggle"> 🔁 複習已學過單字（包含已熟記，可重複複習）</label>
+      </div>
       <div class="quiz-score" id="quizScore"></div>
       <div id="quizArea">
         <div class="quiz-card">
@@ -327,13 +337,9 @@
           <div class="word" id="quizWord"></div>
           <div class="phonetic" id="quizPhonetic"></div>
           <button class="speaker" id="speakQuizBtn" aria-label="播放單字發音"></button>
-          <p style="color:var(--muted);margin:16px 0 0">這個單字的中文意思是？（鍵盤 1–4 也可作答）</p>
+          <p style="color:var(--muted);margin:16px 0 0" id="quizPromptText">這個單字的中文意思是？（鍵盤 1–4 也可作答）</p>
           <div class="options" id="quizOptions"></div>
           <div class="feedback" id="quizFeedback"></div>
-          <div class="quiz-actions">
-            <button class="btn primary" id="quizKnownBtn" style="display:none">✅ 標記為已熟悉（之後不再出題）</button>
-            <button class="btn" id="quizNextBtn" style="display:none">下一題 ➡</button>
-          </div>
         </div>
       </div>
       <div id="quizEmpty" class="empty" style="display:none">
@@ -465,6 +471,37 @@ function wordMap(){
   return m;
 }
 function pendingWords(){ return allWords().filter(w=>!mastered.has(keyOf(w.w))); }
+/* 已學過的單字：已標記熟記的，加上已播種地塊裡的單字。
+   測驗的 3 個干擾選項優先從這裡出，讓學過的字不斷重複出現、加深印象。 */
+function learnedWords(){
+  const keys = new Set(mastered);
+  for(const plot of allPlots()){
+    const prog = plotProgress[plot.id];
+    if(prog && prog.stage >= 1) for(const w of plot.words) keys.add(keyOf(w.w));
+  }
+  return allWords().filter(w=>keys.has(keyOf(w.w)));
+}
+/* 挑 3 個干擾選項：優先用學過的單字，不足再用同程度／全部單字補 */
+function pickDistractors(word, qtype, level, count){
+  count = count || 3;
+  const zhAnswer = qtype === "en2zh";
+  const seen = new Set([zhAnswer ? word.zh : keyOf(word.w)]);
+  const seenZh = new Set([word.zh]);
+  const distractors = [];
+  const sources = [shuffle(learnedWords())];
+  if(level) sources.push(shuffle(levelWords(level)));
+  sources.push(shuffle(pendingWords()), shuffle(allWords()));
+  for(const src of sources){
+    for(const cand of src){
+      if(distractors.length >= count) break;
+      const t = zhAnswer ? cand.zh : keyOf(cand.w);
+      if(keyOf(cand.w) === keyOf(word.w) || seen.has(t) || seenZh.has(cand.zh)) continue;
+      seen.add(t); seenZh.add(cand.zh); distractors.push(cand);
+    }
+    if(distractors.length >= count) break;
+  }
+  return distractors;
+}
 function persist(){
   saveJSON(LS.mastered, [...mastered]);
   saveJSON(LS.custom, customWords);
@@ -492,7 +529,7 @@ function pickVoice(){
   usVoice = voices.find(v=>v.lang === "en-US") || voices.find(v=>v.lang && v.lang.startsWith("en")) || null;
 }
 if("speechSynthesis" in window){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
-function speak(text, onStart){
+function speak(text, onStart, onEnd){
   if(!text) return;
   if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); return; }
   speechSynthesis.cancel();
@@ -500,7 +537,33 @@ function speak(text, onStart){
   u.lang = "en-US"; u.rate = 0.92;
   if(usVoice) u.voice = usVoice;
   if(onStart) u.onstart = onStart;
+  if(onEnd) u.onend = onEnd;
   speechSynthesis.speak(u);
+}
+/* 依序播放一組發音選項（聽發音選中文時，播放 3 個選項的英文發音） */
+function speakSequence(words, onEach, onDone){
+  if(!words.length) return;
+  if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); return; }
+  speechSynthesis.cancel();
+  let i = 0;
+  const playNext = ()=>{
+    if(i >= words.length){ if(onDone) onDone(); return; }
+    const idx = i++;
+    if(onEach) onEach(idx);
+    const u = new SpeechSynthesisUtterance(words[idx]);
+    u.lang = "en-US"; u.rate = 0.92;
+    if(usVoice) u.voice = usVoice;
+    u.onend = ()=>setTimeout(playNext, 400);
+    speechSynthesis.speak(u);
+  };
+  playNext();
+}
+/* 看中文選發音：3 個選項發音自動依序播放，正在播放的選項會亮起來 */
+function playPronunciationOptions(options, containerSelector){
+  const btns = document.querySelectorAll(containerSelector + " .option");
+  speakSequence(options.map(o=>o.w),
+    idx=>btns.forEach((b,i)=>b.classList.toggle("playing", i === idx)),
+    ()=>btns.forEach(b=>b.classList.remove("playing")));
 }
 /* 字卡出現時自動播放發音。部分瀏覽器在使用者第一次互動前會擋下語音，
    若自動播放沒有真的開始，就在第一次點擊卡片／按鍵時補播一次。 */
@@ -529,6 +592,10 @@ document.querySelectorAll("nav.tabs button").forEach(btn=>{
     if(activeTab === "bin") renderBin();
     if(activeTab === "share") renderCustomList();
     if(activeTab === "quiz" && quizMode === "free" && !quizCurrent) newQuiz();
+    else if(activeTab === "quiz" && quizMode === "free" && quizCurrent && !quizAnswered){
+      if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
+      else if(settings.autoSpeak) speak(quizCurrent.word.w);
+    }
     if(activeTab === "quiz" && quizMode === "orchard" && !session) renderOrchard();
     if(activeTab === "cards") autoSpeakCurrent();
     window.scrollTo({top:0, behavior:"smooth"});
@@ -624,15 +691,29 @@ $("stillBtn").addEventListener("click", ()=>{
 });
 
 /* ---------- 測驗 ---------- */
-let quizCurrent = null, quizAnswered = false, lastQuizKey = null;
+let quizCurrent = null, quizAnswered = false, lastQuizKey = null, quizTypeIdx = 0;
 function renderQuizScore(){
   const acc = stats.quizTotal ? Math.round(stats.quizCorrect/stats.quizTotal*100) : 0;
+  const review = $("reviewLearnedToggle") && $("reviewLearnedToggle").checked;
   $("quizScore").innerHTML = "累計答對 <b>" + stats.quizCorrect + "</b> / " + stats.quizTotal +
-    " 題（正確率 " + acc + "%）・題目只從<b>尚未熟悉</b>的單字出題";
+    " 題（正確率 " + acc + "%）・" +
+    (review ? "複習模式：從<b>已學過</b>的單字出題，可重複複習"
+            : "題目從<b>尚未熟悉</b>的單字出題") +
+    "・3 個干擾選項優先用學過的單字";
 }
 function newQuiz(){
+  clearTimeout(quizAutoTimer);
   renderQuizScore();
-  const pool = pendingWords();
+  let pool = pendingWords();
+  if($("reviewLearnedToggle").checked){
+    const learned = learnedWords();
+    if(learned.length) pool = learned;
+    else{
+      $("reviewLearnedToggle").checked = false;
+      toast("還沒有學過的單字，先去果園播種一塊地吧 🌱");
+      renderQuizScore();
+    }
+  }
   $("quizArea").style.display = pool.length ? "" : "none";
   $("quizEmpty").style.display = pool.length ? "none" : "";
   quizCurrent = null; quizAnswered = false;
@@ -641,41 +722,49 @@ function newQuiz(){
   if(!candidates.length) candidates = pool;
   const word = candidates[Math.floor(Math.random()*candidates.length)];
   lastQuizKey = keyOf(word.w);
-  /* 干擾選項優先從待學習單字取，不足再從全部單字補，中文釋義不可重複 */
-  const seenZh = new Set([word.zh]);
-  const distractors = [];
-  for(const src of [shuffle(pool), shuffle(allWords())]){
-    for(const w of src){
-      if(distractors.length >= 3) break;
-      if(keyOf(w.w) === keyOf(word.w) || seenZh.has(w.zh)) continue;
-      seenZh.add(w.zh); distractors.push(w);
-    }
-    if(distractors.length >= 3) break;
-  }
-  const options = shuffle([word].concat(distractors));
-  quizCurrent = {word, options};
-  $("quizWord").textContent = word.w;
-  $("quizPhonetic").textContent = word.p || "";
+  /* 題型輪替：看英文選中文 → 聽發音選中文；3 個干擾選項優先用學過的單字 */
+  const qtype = (quizTypeIdx++ % 2 === 0) ? "en2zh" : "zh2listen";
+  const options = shuffle([word].concat(pickDistractors(word, qtype, word.level, qtype === "zh2listen" ? 2 : 3)));
+  quizCurrent = {word, options, qtype};
+  $("freeQuizArea").dataset.qtype = qtype;
+  $("quizWord").textContent = qtype === "zh2listen" ? word.zh : word.w;
+  $("quizPhonetic").textContent = qtype === "zh2listen" ? "" : (word.p || "");
+  $("speakQuizBtn").style.display = qtype === "zh2listen" ? "none" : "";
   $("quizPos").textContent = word.pos || "—";
   $("quizLevel").textContent = word.level || "自訂";
+  $("quizPromptText").textContent = qtype === "zh2listen"
+    ? "題目是上面的中文意思：3 個發音選項會自動依序播放（亮起來的就是正在播放的），也可點喇叭重聽個別選項，選出符合題目意思的那個發音"
+    : "這個單字的中文意思是？（鍵盤 1–4 也可作答）";
   $("quizFeedback").textContent = "";
   $("quizFeedback").className = "feedback";
-  $("quizKnownBtn").style.display = "none";
-  $("quizKnownBtn").disabled = false;
-  $("quizKnownBtn").textContent = "✅ 標記為已熟悉（之後不再出題）";
-  $("quizNextBtn").style.display = "none";
   const box = $("quizOptions"); box.innerHTML = "";
   options.forEach((opt, i)=>{
     const b = document.createElement("button");
     b.className = "option";
-    b.textContent = (i+1) + ". " + opt.zh;
+    b.textContent = (i+1) + ". " + (qtype === "zh2listen" ? "選這個發音" : opt.zh);
     b.addEventListener("click", ()=>answerQuiz(b, opt));
-    box.appendChild(b);
+    if(qtype === "zh2listen"){
+      const row = document.createElement("div"); row.className = "option-row";
+      const sp = document.createElement("button"); sp.className = "speaker small"; sp.innerHTML = speakerSVG;
+      sp.setAttribute("aria-label", "播放選項 " + (i+1) + " 的發音");
+      sp.addEventListener("click", ()=>speak(opt.w));
+      row.append(sp, b);
+      box.appendChild(row);
+    } else {
+      box.appendChild(b);
+    }
   });
+  /* 圖卡一出現就自動播放發音（跟單字卡一樣）；
+     看中文選發音題則自動依序播放 3 個選項的發音 */
+  if(qtype === "zh2listen") playPronunciationOptions(options, "#quizOptions");
+  else if(settings.autoSpeak) speak(word.w);
 }
+$("reviewLearnedToggle").addEventListener("change", newQuiz);
 function answerQuiz(btn, opt){
   if(quizAnswered || !quizCurrent) return;
   quizAnswered = true;
+  if("speechSynthesis" in window) speechSynthesis.cancel();
+  document.querySelectorAll("#quizOptions .option.playing").forEach(b=>b.classList.remove("playing"));
   const word = quizCurrent.word;
   const correct = keyOf(opt.w) === keyOf(word.w);
   stats.quizTotal++; if(correct) stats.quizCorrect++;
@@ -689,22 +778,17 @@ function answerQuiz(btn, opt){
   if(correct){
     fb.textContent = "🎉 答對了！" + word.w + " = " + word.zh;
     fb.className = "feedback ok";
-    $("quizKnownBtn").style.display = "";
   } else {
     fb.textContent = "❌ 答錯了，正確答案是：" + word.w + " = " + word.zh;
     fb.className = "feedback no";
   }
-  $("quizNextBtn").style.display = "";
+  /* 答完直接自動跳下一題，不用再按任何按鈕 */
+  clearTimeout(quizAutoTimer);
+  quizAutoTimer = setTimeout(()=>{
+    if(activeTab === "quiz" && quizMode === "free") newQuiz();
+  }, correct ? 800 : 1800);
 }
-$("quizNextBtn").addEventListener("click", newQuiz);
-$("quizKnownBtn").addEventListener("click", ()=>{
-  if(!quizCurrent) return;
-  mastered.add(keyOf(quizCurrent.word.w));
-  persist(); updateStats(); rebuildDeck();
-  $("quizKnownBtn").disabled = true;
-  $("quizKnownBtn").textContent = "✅ 已標記熟記，之後不再出題";
-  toast("✅「" + quizCurrent.word.w + "」已排除出題清單");
-});
+let quizAutoTimer = null;
 $("speakQuizBtn").addEventListener("click", ()=>{ if(quizCurrent) speak(quizCurrent.word.w); });
 
 /* ---------- 果園模式：地塊播種・澆水複習（記憶曲線） ---------- */
@@ -761,6 +845,10 @@ function setQuizMode(mode){
   $("orchardHome").style.display = (mode === "orchard" && !session) ? "" : "none";
   $("sessionArea").style.display = (mode === "orchard" && session) ? "" : "none";
   if(mode === "free" && !quizCurrent) newQuiz();
+  else if(mode === "free" && quizCurrent && !quizAnswered){
+    if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
+    else if(settings.autoSpeak) speak(quizCurrent.word.w);
+  }
   if(mode === "orchard" && !session) renderOrchard();
 }
 $("modeOrchardBtn").addEventListener("click", ()=>setQuizMode("orchard"));
@@ -825,12 +913,26 @@ function renderPlotDetail(plot){
     "・已熟記 " + info.masteredCount + " / " + plot.words.length + " 個";
   const chips = document.createElement("div"); chips.className = "plot-words";
   for(const w of plot.words){
-    const s = document.createElement("span");
-    s.textContent = w.w + (mastered.has(keyOf(w.w)) ? " ✓" : "");
-    if(mastered.has(keyOf(w.w))) s.className = "mastered";
-    s.title = w.zh;
+    const s = document.createElement("button");
+    const isMastered = mastered.has(keyOf(w.w));
+    s.textContent = w.w + (isMastered ? " ✓ 已熟" : "");
+    if(isMastered) s.className = "mastered";
+    s.title = w.zh + (isMastered ? "（點一下恢復成未熟悉）" : "（點一下標記：我已經很熟了）");
+    s.addEventListener("click", ()=>{
+      if(mastered.has(keyOf(w.w))){
+        mastered.delete(keyOf(w.w));
+        toast("↩「" + w.w + "」已恢復成未熟悉");
+      } else {
+        mastered.add(keyOf(w.w));
+        toast("✅「" + w.w + "」我已經很熟了，測驗前先排除");
+      }
+      persist(); updateStats(); rebuildDeck(); renderOrchard();
+    });
     chips.appendChild(s);
   }
+  const chipHint = document.createElement("div");
+  chipHint.style.cssText = "color:var(--muted);font-size:14px;margin:-6px 0 14px";
+  chipHint.textContent = "💡 測驗前先點選已經很熟的單字標記排除，測驗進行中就不會被打擾；再點一次可恢復。";
   const row = document.createElement("div"); row.className = "btn-row";
   const startBtn = document.createElement("button"); startBtn.className = "btn primary";
   startBtn.textContent = info.stage === 0 ? "🌱 開始播種學習" :
@@ -842,7 +944,7 @@ function renderPlotDetail(plot){
   row.appendChild(startBtn);
   if(!info.allMastered){
     const markBtn = document.createElement("button"); markBtn.className = "btn";
-    markBtn.textContent = "✅ 全部標記已熟悉";
+    markBtn.textContent = "✅ 我已經很熟了（全部標記已熟悉）";
     markBtn.addEventListener("click", ()=>{
       plot.words.forEach(w=>mastered.add(keyOf(w.w)));
       persist(); updateStats(); rebuildDeck(); renderOrchard();
@@ -850,7 +952,7 @@ function renderPlotDetail(plot){
     });
     row.appendChild(markBtn);
   }
-  card.append(h, meta, chips, row);
+  card.append(h, meta, chips, chipHint, row);
   box.appendChild(card);
 }
 $("orchardLevel").addEventListener("change", ()=>{ selectedPlotId = null; $("orchardNo").value = 0; renderOrchard(); });
@@ -868,7 +970,7 @@ $("waterTodayBtn").addEventListener("click", ()=>{
 });
 
 /* ----- 播種／澆水 session：先認識 2 個字 → 馬上小測驗 → 滾動加入新字 → 總複習 ----- */
-const Q_TYPES = ["en2zh", "zh2en", "listen"];
+const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen"];
 function startSession(plot){
   const info = plotInfo(plot);
   const words = plot.words.filter(w=>!mastered.has(keyOf(w.w)));
@@ -937,19 +1039,10 @@ function renderStep(){
       box.append(row, exZh);
       body.appendChild(box);
     }
-    const knownBtn = document.createElement("button"); knownBtn.className = "btn warn";
-    knownBtn.textContent = "😌 我已經會了（排除）";
-    knownBtn.addEventListener("click", ()=>{
-      mastered.add(keyOf(w.w));
-      persist(); updateStats(); rebuildDeck();
-      removeFutureStepsFor(keyOf(w.w));
-      toast("✅「" + w.w + "」已標記熟記，不會再出現");
-      sessionNext();
-    });
     const nextBtn = document.createElement("button"); nextBtn.className = "btn primary";
     nextBtn.textContent = "看懂了，下一個 ➡";
     nextBtn.addEventListener("click", sessionNext);
-    actions.append(knownBtn, nextBtn);
+    actions.append(nextBtn);
     if(settings.autoSpeak) speak(w.w);
     return;
   }
@@ -971,6 +1064,11 @@ function renderStep(){
     const pos = document.createElement("div"); pos.className = "phonetic"; pos.textContent = w.pos || "";
     instruction.textContent = "看中文，選出正確的英文單字（鍵盤 1–4 也可作答）";
     body.append(zh, pos, instruction);
+  } else if(step.qtype === "zh2listen"){
+    const zh = document.createElement("div"); zh.className = "prompt-zh"; zh.textContent = w.zh;
+    const pos = document.createElement("div"); pos.className = "phonetic"; pos.textContent = w.pos || "";
+    instruction.textContent = "題目是上面的中文意思：3 個發音選項會自動依序播放（亮起來的就是正在播放的），也可點喇叭重聽個別選項，選出符合題目意思的那個發音";
+    body.append(zh, pos, instruction);
   } else {
     const listen = document.createElement("button"); listen.className = "listen-btn"; listen.innerHTML = speakerSVG;
     listen.setAttribute("aria-label", "再聽一次發音");
@@ -979,34 +1077,35 @@ function renderStep(){
     body.append(listen, instruction);
   }
   const options = makeSessionOptions(w, step.qtype, session.plot.level);
+  session.currentOptions = options;
   const grid = document.createElement("div"); grid.className = "options"; grid.id = "sessionOptions";
   options.forEach((opt, i)=>{
     const b = document.createElement("button");
     b.className = "option";
-    b.textContent = (i+1) + ". " + (step.qtype === "en2zh" ? opt.zh : opt.w);
+    b.textContent = (i+1) + ". " + (step.qtype === "en2zh" ? opt.zh :
+      step.qtype === "zh2listen" ? "選這個發音" : opt.w);
     b.addEventListener("click", ()=>answerStep(b, opt, options));
-    grid.appendChild(b);
+    if(step.qtype === "zh2listen"){
+      const row = document.createElement("div"); row.className = "option-row";
+      const sp = document.createElement("button"); sp.className = "speaker small"; sp.innerHTML = speakerSVG;
+      sp.setAttribute("aria-label", "播放選項 " + (i+1) + " 的發音");
+      sp.addEventListener("click", ()=>speak(opt.w));
+      row.append(sp, b);
+      grid.appendChild(row);
+    } else {
+      grid.appendChild(b);
+    }
   });
   body.appendChild(grid);
   if(step.qtype === "listen") speak(w.w);
+  else if(step.qtype === "zh2listen") playPronunciationOptions(options, "#sessionOptions");
 }
 function makeSessionOptions(word, qtype, level){
-  const answerText = qtype === "en2zh" ? word.zh : keyOf(word.w);
-  const seen = new Set([answerText]);
-  const seenZh = new Set([word.zh]); /* 看中文選英文時，避免出現同中文釋義的干擾選項 */
-  const distractors = [];
-  for(const src of [shuffle(levelWords(level)), shuffle(allWords())]){
-    for(const cand of src){
-      if(distractors.length >= 3) break;
-      const t = qtype === "en2zh" ? cand.zh : keyOf(cand.w);
-      if(keyOf(cand.w) === keyOf(word.w) || seen.has(t) || seenZh.has(cand.zh)) continue;
-      seen.add(t); seenZh.add(cand.zh); distractors.push(cand);
-    }
-    if(distractors.length >= 3) break;
-  }
-  return shuffle([word].concat(distractors));
+  return shuffle([word].concat(pickDistractors(word, qtype, level, qtype === "zh2listen" ? 2 : 3)));
 }
 function answerStep(btn, opt, options){
+  if("speechSynthesis" in window) speechSynthesis.cancel();
+  document.querySelectorAll("#sessionOptions .option.playing").forEach(b=>b.classList.remove("playing"));
   const step = session.steps[session.idx];
   const w = step.word;
   const correct = keyOf(opt.w) === keyOf(w.w);
@@ -1030,21 +1129,15 @@ function answerStep(btn, opt, options){
     fb.className = "feedback no";
     session.steps.push({kind:"quiz", word:w, qtype:step.qtype, phase:"🔁 錯題重考", firstAttempt:false});
   }
-  const actions = $("sessionActions"); actions.innerHTML = "";
-  const knownBtn = document.createElement("button"); knownBtn.className = "btn";
-  knownBtn.textContent = "✅ 這個我已經很熟了（排除）";
-  knownBtn.addEventListener("click", ()=>{
-    mastered.add(keyOf(w.w));
-    persist(); updateStats(); rebuildDeck();
-    removeFutureStepsFor(keyOf(w.w));
-    toast("✅「" + w.w + "」已標記熟記，不會再出現");
-    sessionNext();
-  });
-  const nextBtn = document.createElement("button"); nextBtn.className = "btn primary";
-  nextBtn.textContent = session.idx + 1 >= session.steps.length ? "看結果 🏁" : "下一題 ➡";
-  nextBtn.addEventListener("click", sessionNext);
-  actions.append(knownBtn, nextBtn);
+  $("sessionActions").innerHTML = "";
+  /* 答完直接自動跳下一題，不用再按任何按鈕 */
+  clearTimeout(sessionAutoTimer);
+  const thisSession = session;
+  sessionAutoTimer = setTimeout(()=>{
+    if(session === thisSession && !session.finished) sessionNext();
+  }, correct ? 800 : 1800);
 }
+let sessionAutoTimer = null;
 function finishSession(){
   const plot = session.plot, mode = session.mode;
   const acc = session.firstTotal ? Math.round(session.firstCorrect/session.firstTotal*100) : 100;
@@ -1080,18 +1173,6 @@ function finishSession(){
   const p = document.createElement("p"); p.style.color = "var(--muted)"; p.textContent = detail;
   body.append(h, p);
   const actions = $("sessionActions"); actions.innerHTML = "";
-  const remaining = plot.words.filter(w=>!mastered.has(keyOf(w.w)));
-  if(remaining.length){
-    const markBtn = document.createElement("button"); markBtn.className = "btn";
-    markBtn.textContent = "✅ 這塊地全部標記已熟悉";
-    markBtn.addEventListener("click", ()=>{
-      plot.words.forEach(w=>mastered.add(keyOf(w.w)));
-      persist(); updateStats(); rebuildDeck();
-      toast("✅ 第 " + (plot.index+1) + " 塊地已全部標記熟記");
-      markBtn.disabled = true; markBtn.textContent = "✅ 已全部標記熟記";
-    });
-    actions.appendChild(markBtn);
-  }
   const nextPlot = duePlots()[0] ||
     plotsForLevel(plot.level).find(p=>plotInfo(p).stage === 0 && !plotInfo(p).allMastered);
   if(nextPlot){
@@ -1116,6 +1197,7 @@ function finishSession(){
   $("sessionQuitBtn").textContent = "🌳 回果園";
 }
 function quitSession(){
+  clearTimeout(sessionAutoTimer);
   session = null;
   $("sessionArea").style.display = "none";
   $("orchardHome").style.display = "";
