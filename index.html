@@ -328,6 +328,17 @@
     <!-- 自由測驗（原本的四選一） -->
     <div id="freeQuizArea" style="display:none">
       <div class="controls">
+        <label>程度
+          <select id="quizLevelFilter">
+            <option value="">全部程度</option>
+            <option value="A1">A1 入門</option>
+            <option value="A2">A2 基礎</option>
+            <option value="B1">B1 中級</option>
+            <option value="B2">B2 中高級</option>
+            <option value="C1">C1 高級</option>
+            <option value="自訂">自訂新增</option>
+          </select>
+        </label>
         <label><input type="checkbox" id="reviewLearnedToggle"> 🔁 複習已學過單字（包含已熟記，可重複複習）</label>
       </div>
       <div class="quiz-score" id="quizScore"></div>
@@ -344,8 +355,8 @@
       </div>
       <div id="quizEmpty" class="empty" style="display:none">
         <div class="big-emoji">🏆</div>
-        <h2>沒有待學習的單字可以出題了！</h2>
-        <p>全部單字都已標記熟記。可以到回收桶恢復一些單字回來複習，或新增自己的單字。</p>
+        <h2 id="quizEmptyTitle">沒有待學習的單字可以出題了！</h2>
+        <p id="quizEmptyText">全部單字都已標記熟記。可以到回收桶恢復一些單字回來複習，或新增自己的單字。</p>
       </div>
     </div>
   </section>
@@ -529,32 +540,51 @@ function pickVoice(){
   usVoice = voices.find(v=>v.lang === "en-US") || voices.find(v=>v.lang && v.lang.startsWith("en")) || null;
 }
 if("speechSynthesis" in window){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
+let speakSequenceId = 0; /* 播放序號：新播放會讓舊的待播／依序播放失效，避免交錯 */
 function speak(text, onStart, onEnd){
   if(!text) return;
   if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); return; }
+  const mySpeakId = ++speakSequenceId; /* 取消正在依序播放的發音選項 */
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "en-US"; u.rate = 0.92;
   if(usVoice) u.voice = usVoice;
   if(onStart) u.onstart = onStart;
   if(onEnd) u.onend = onEnd;
-  /* cancel 後稍等一下再播，避免部分瀏覽器把這句吃掉 */
-  setTimeout(()=>speechSynthesis.speak(u), 60);
+  /* cancel 後稍等一下再播，避免部分瀏覽器把這句吃掉；
+     若期間已有更新的播放，這句就不要再播 */
+  setTimeout(()=>{ if(mySpeakId === speakSequenceId) speechSynthesis.speak(u); }, 60);
 }
-/* 依序播放一組發音選項（聽發音選中文時，播放 3 個選項的英文發音） */
+/* 依序播放一組發音選項（看中文選發音時，播放 3 個選項的英文發音）。
+   每個選項之間停頓約 0.7 秒，不要黏在一起，讓使用者聽清楚差異。 */
+const PRONUNCIATION_OPTION_GAP_MS = 700;
+function cancelSpeakSequence(){
+  speakSequenceId++;
+  if("speechSynthesis" in window) speechSynthesis.cancel();
+}
 function speakSequence(words, onEach, onDone){
   if(!words.length) return;
   if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); return; }
   speechSynthesis.cancel();
+  const mySequenceId = ++speakSequenceId;
   let i = 0;
   const playNext = ()=>{
+    if(mySequenceId !== speakSequenceId) return; /* 已被新播放／作答取消 */
     if(i >= words.length){ if(onDone) onDone(); return; }
     const idx = i++;
     if(onEach) onEach(idx);
     const u = new SpeechSynthesisUtterance(words[idx]);
     u.lang = "en-US"; u.rate = 0.92;
     if(usVoice) u.voice = usVoice;
-    u.onend = ()=>setTimeout(playNext, 400);
+    let advanced = false;
+    const advance = ()=>{
+      if(advanced) return;
+      advanced = true;
+      if(i < words.length && onEach) onEach(-1); /* 間隔期間先取消亮起 */
+      setTimeout(playNext, PRONUNCIATION_OPTION_GAP_MS);
+    };
+    u.onend = advance;
+    u.onerror = advance;
     speechSynthesis.speak(u);
   };
   playNext();
@@ -696,8 +726,9 @@ let quizCurrent = null, quizAnswered = false, lastQuizKey = null, quizTypeIdx = 
 function renderQuizScore(){
   const acc = stats.quizTotal ? Math.round(stats.quizCorrect/stats.quizTotal*100) : 0;
   const review = $("reviewLearnedToggle") && $("reviewLearnedToggle").checked;
+  const level = $("quizLevelFilter") ? $("quizLevelFilter").value : "";
   $("quizScore").innerHTML = "累計答對 <b>" + stats.quizCorrect + "</b> / " + stats.quizTotal +
-    " 題（正確率 " + acc + "%）・" +
+    " 題（正確率 " + acc + "%）・程度：<b>" + (level || "全部") + "</b>・" +
     (review ? "複習模式：從<b>已學過</b>的單字出題，可重複複習"
             : "題目從<b>尚未熟悉</b>的單字出題") +
     "・3 個干擾選項優先用學過的單字";
@@ -705,20 +736,51 @@ function renderQuizScore(){
 function newQuiz(){
   clearTimeout(quizAutoTimer);
   renderQuizScore();
-  let pool = pendingWords();
-  if($("reviewLearnedToggle").checked){
+  /* 程度篩選：只從符合所選程度的單字出題（全部 = 不限程度）。
+     一般模式抽尚未熟記的；複習模式抽已學過的（含已熟記）。 */
+  const level = $("quizLevelFilter").value;
+  const inLevel = w => !level || w.level === level;
+  const review = $("reviewLearnedToggle").checked;
+  let pool;
+  if(review){
     const learned = learnedWords();
-    if(learned.length) pool = learned;
-    else{
+    if(learned.length){
+      pool = learned.filter(inLevel);
+    } else {
+      /* 完全還沒有學過的單字：維持原本行為，自動關閉複習開關並提示 */
       $("reviewLearnedToggle").checked = false;
       toast("還沒有學過的單字，先去果園播種一塊地吧 🌱");
       renderQuizScore();
+      pool = pendingWords().filter(inLevel);
     }
+  } else {
+    pool = pendingWords().filter(inLevel);
   }
   $("quizArea").style.display = pool.length ? "" : "none";
   $("quizEmpty").style.display = pool.length ? "none" : "";
   quizCurrent = null; quizAnswered = false;
-  if(!pool.length) return;
+  if(!pool.length){
+    /* 所選程度沒有符合條件的單字：友善提示，引導切換程度或調整開關 */
+    const reviewing = $("reviewLearnedToggle").checked;
+    if(level && reviewing){
+      $("quizEmptyTitle").textContent = "這個程度還沒有已學過的單字可以複習";
+      $("quizEmptyText").textContent = "「" + level + "」程度目前尚無已學過（包含已熟記）的單字。" +
+        "可以切換到其他程度，或關閉「🔁 複習已學過單字」改考尚未熟記的單字。";
+    } else if(level === "自訂"){
+      $("quizEmptyTitle").textContent = "自訂單字目前沒有待學習的可以出題";
+      $("quizEmptyText").textContent = "你可能還沒新增自訂單字，或自訂單字都已熟記。" +
+        "可以切換到其他程度、開啟「🔁 複習已學過單字」，或到「新增／分享」加入自訂單字。";
+    } else if(level){
+      $("quizEmptyTitle").textContent = "這個程度的單字都熟記了！🎉";
+      $("quizEmptyText").textContent = "「" + level + "」程度目前沒有尚未熟記的單字可以出題。" +
+        "可以切換到其他程度，或開啟「🔁 複習已學過單字」複習這個程度已學過的單字。";
+    } else {
+      $("quizEmptyTitle").textContent = "沒有待學習的單字可以出題了！";
+      $("quizEmptyText").textContent = "全部單字都已標記熟記。可以開啟「🔁 複習已學過單字」複習，" +
+        "到回收桶恢復一些單字回來，或新增自己的單字。";
+    }
+    return;
+  }
   let candidates = pool.filter(w=>keyOf(w.w) !== lastQuizKey);
   if(!candidates.length) candidates = pool;
   const word = candidates[Math.floor(Math.random()*candidates.length)];
@@ -761,10 +823,11 @@ function newQuiz(){
   else speak(word.w);   /* 英文題目一出現就自動發音，再選中文意思 */
 }
 $("reviewLearnedToggle").addEventListener("change", newQuiz);
+$("quizLevelFilter").addEventListener("change", ()=>{ lastQuizKey = null; newQuiz(); });
 function answerQuiz(btn, opt){
   if(quizAnswered || !quizCurrent) return;
   quizAnswered = true;
-  if("speechSynthesis" in window) speechSynthesis.cancel();
+  cancelSpeakSequence();
   document.querySelectorAll("#quizOptions .option.playing").forEach(b=>b.classList.remove("playing"));
   const word = quizCurrent.word;
   const correct = keyOf(opt.w) === keyOf(word.w);
@@ -783,6 +846,8 @@ function answerQuiz(btn, opt){
     fb.textContent = "❌ 答錯了，正確答案是：" + word.w + " = " + word.zh;
     fb.className = "feedback no";
   }
+  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
+  if(quizCurrent.qtype === "zh2en") speak(word.w);
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(quizAutoTimer);
   quizAutoTimer = setTimeout(()=>{
@@ -1105,7 +1170,7 @@ function makeSessionOptions(word, qtype, level){
   return shuffle([word].concat(pickDistractors(word, qtype, level, qtype === "zh2listen" ? 2 : 3)));
 }
 function answerStep(btn, opt, options){
-  if("speechSynthesis" in window) speechSynthesis.cancel();
+  cancelSpeakSequence();
   document.querySelectorAll("#sessionOptions .option.playing").forEach(b=>b.classList.remove("playing"));
   const step = session.steps[session.idx];
   const w = step.word;
@@ -1130,6 +1195,8 @@ function answerStep(btn, opt, options){
     fb.className = "feedback no";
     session.steps.push({kind:"quiz", word:w, qtype:step.qtype, phase:"🔁 錯題重考", firstAttempt:false});
   }
+  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
+  if(step.qtype === "zh2en") speak(w.w);
   $("sessionActions").innerHTML = "";
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(sessionAutoTimer);
