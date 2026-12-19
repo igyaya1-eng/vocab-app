@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="app-version" content="2026.12.19-6">
+<meta name="app-version" content="2026.12.19-9">
 <title>個人單字庫｜單字卡・測驗・已熟記排除</title>
 <style>
   :root{
@@ -46,7 +46,7 @@
   @keyframes fade{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
   .controls{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center;margin-bottom:14px}
   .controls label{font-size:15px;color:var(--muted);display:flex;align-items:center;gap:6px;cursor:pointer}
-  select,input[type=text],textarea{font-family:inherit;font-size:16px;color:var(--ink);
+  select,input[type=text],input[type=number],textarea{font-family:inherit;font-size:16px;color:var(--ink);
     background:var(--card);border:1.5px solid var(--line);border-radius:12px;padding:9px 12px}
   select:focus,input:focus,textarea:focus{outline:2px solid var(--green);outline-offset:1px}
   .btn{border:1.5px solid var(--line);background:var(--card);color:var(--ink);border-radius:12px;
@@ -385,6 +385,17 @@
           </select>
         </label>
         <label><input type="checkbox" id="reviewLearnedToggle"> 🔁 複習已學過單字（包含已熟記，可重複複習）</label>
+        <label><input type="checkbox" id="excludeMasteredToggle" disabled> 複習時不包含已熟記（只複習學過但還沒熟記的）</label>
+      </div>
+      <div class="controls">
+        <label>地塊範圍 第
+          <input type="number" id="quizPlotFrom" min="1" step="1" placeholder="起" style="width:72px">
+          塊 到 第
+          <input type="number" id="quizPlotTo" min="1" step="1" placeholder="迄" style="width:72px">
+          塊
+        </label>
+        <button class="btn" id="quizPlotRangeClear" type="button">清除範圍</button>
+        <span id="quizPlotRangeNote" style="color:var(--muted);font-size:14px">只抽這個範圍地塊裡的單字（留空＝全部地塊；選全部程度時，各程度果園的同編號地塊都算）</span>
       </div>
       <div class="quiz-score" id="quizScore"></div>
       <div id="quizArea">
@@ -572,7 +583,8 @@ function ensureStatsFields(){
   if(!stats.masteredLog || typeof stats.masteredLog !== "object" || Array.isArray(stats.masteredLog)) stats.masteredLog = {};
 }
 ensureStatsFields();
-let settings = Object.assign({autoSpeak:true}, loadJSON(LS.settings, {}));
+let settings = Object.assign({autoSpeak:true, freeQuizExcludeMastered:false,
+  freeQuizPlotFrom:null, freeQuizPlotTo:null}, loadJSON(LS.settings, {}));
 let plotProgress = loadJSON(LS.plots, {});
 
 const keyOf = w => String(w).trim().toLowerCase();
@@ -810,25 +822,101 @@ function pickVoice(){
 }
 if("speechSynthesis" in window){ pickVoice(); speechSynthesis.onvoiceschanged = pickVoice; }
 let speakSequenceId = 0; /* 播放序號：新播放會讓舊的待播／依序播放失效，避免交錯 */
+let activeSpeakFinish = null; /* 目前這句發音的結束回呼（只呼叫一次） */
+let speakEndWaiters = []; /* 等目前這句發音結束的回呼（答後跳題重聽延伸用） */
 function speak(text, onStart, onEnd){
-  if(!text) return;
-  if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); return; }
+  /* onEnd 保證只被呼叫一次：正常播完、錯誤、不支援語音、
+     被新播放／取消取代時都會呼叫，等待發音結束的跳題邏輯才不會卡住 */
+  let finished = false;
+  const finish = ()=>{
+    if(finished) return;
+    finished = true;
+    const wasActive = activeSpeakFinish === finish;
+    if(wasActive) activeSpeakFinish = null;
+    if(onEnd) onEnd();
+    /* 只有目前這句真的結束才通知等待者；被取代的舊句不誤觸 */
+    if(wasActive && speakEndWaiters.length){
+      const waiters = speakEndWaiters; speakEndWaiters = [];
+      waiters.forEach(cb=>cb());
+    }
+  };
+  const prevFinish = activeSpeakFinish;
+  activeSpeakFinish = finish;
   const mySpeakId = ++speakSequenceId; /* 取消正在依序播放的發音選項 */
+  if(prevFinish) prevFinish(); /* 前一句被這句取代，視為已結束 */
+  if(!text){ finish(); return; }
+  if(!("speechSynthesis" in window)){ toast("這個瀏覽器不支援語音發音"); finish(); return; }
   speechSynthesis.cancel();
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "en-US"; u.rate = 0.92;
   if(usVoice) u.voice = usVoice;
   if(onStart) u.onstart = onStart;
-  if(onEnd) u.onend = onEnd;
+  u.onend = finish;
+  u.onerror = finish;
   /* cancel 後稍等一下再播，避免部分瀏覽器把這句吃掉；
-     若期間已有更新的播放，這句就不要再播 */
-  setTimeout(()=>{ if(mySpeakId === speakSequenceId) speechSynthesis.speak(u); }, 60);
+     若期間已有更新的播放，這句就不要再播（並視為已結束） */
+  setTimeout(()=>{
+    if(mySpeakId === speakSequenceId) speechSynthesis.speak(u);
+    else finish();
+  }, 60);
+}
+/* 答後自動跳題：等發音播完才跳，不要截斷發音。
+   實際跳題時間取「最短停留 minMs」與「發音結束」較晚者；
+   防呆上限 SPEECH_ADVANCE_MAX_MS：onend 沒觸發／語音卡住時也會自動跳，不會卡死。
+   回傳取消函式：中途離開／切換模式時取消待跳（發音另由 cancelSpeakSequence 停掉）。 */
+const SPEECH_ADVANCE_MAX_MS = 5000;
+function scheduleAdvanceAfterSpeech(text, minMs, advanceFn){
+  const start = Date.now();
+  let done = false, minTimer = null, maxTimer = null, mySpeakId = null;
+  const fire = ()=>{
+    if(done) return;
+    done = true;
+    clearTimeout(minTimer); clearTimeout(maxTimer);
+    advanceFn();
+  };
+  const speechDone = ()=>{
+    if(done) return;
+    /* 等待期間使用者按喇叭重聽（有更新的發音正在播）：
+       改等這次重聽播完再跳，不要截斷使用者主動重播的發音 */
+    if(mySpeakId !== null && speakSequenceId !== mySpeakId && activeSpeakFinish){
+      mySpeakId = speakSequenceId;
+      speakEndWaiters.push(speechDone); /* 等這次重聽播完再重新判斷 */
+      clearTimeout(maxTimer);
+      maxTimer = setTimeout(fire, SPEECH_ADVANCE_MAX_MS);
+      return;
+    }
+    const remain = minMs - (Date.now() - start);
+    if(remain <= 0) fire();
+    else minTimer = setTimeout(fire, remain);
+  };
+  maxTimer = setTimeout(fire, SPEECH_ADVANCE_MAX_MS);
+  if(text){ speak(text, null, speechDone); mySpeakId = speakSequenceId; }
+  else speechDone();
+  return ()=>{ done = true; clearTimeout(minTimer); clearTimeout(maxTimer); };
 }
 /* 依序播放一組發音選項（看中文選發音時，播放 3 個選項的英文發音）。
    每個選項之間停頓約 0.7 秒，不要黏在一起，讓使用者聽清楚差異。 */
+/* 中途離開／切換模式：取消待跳計時與發音，不要跳到錯的畫面；
+   回到原模式時再接續跳下一題（resumePendingAdvance），不會卡在已答完的題目 */
+function cancelPendingAdvances(){
+  if(typeof quizAutoCancel !== "undefined" && quizAutoCancel) quizAutoCancel();
+  if(typeof sessionAutoCancel !== "undefined" && sessionAutoCancel) sessionAutoCancel();
+  cancelSpeakSequence();
+}
+function resumePendingAdvance(){
+  if(activeTab !== "quiz") return;
+  if(quizMode === "free" && quizCurrent && quizAnswered){ newQuiz(); return; }
+  if(quizMode === "orchard" && session && session.pendingAdvance && !session.finished){
+    session.pendingAdvance = false; sessionNext(); return;
+  }
+  if(quizMode === "orchard" && wrongSession && wrongSession.pendingAdvance){
+    wrongSession.pendingAdvance = false; wrongSession.idx++; renderWrongStep();
+  }
+}
 const PRONUNCIATION_OPTION_GAP_MS = 700;
 function cancelSpeakSequence(){
   speakSequenceId++;
+  if(activeSpeakFinish) activeSpeakFinish(); /* 被取消的發音視為結束，等待者不卡住 */
   if("speechSynthesis" in window) speechSynthesis.cancel();
 }
 function speakSequence(words, onEach, onDone){
@@ -886,7 +974,9 @@ document.addEventListener("pointerdown", e=>{
 let activeTab = "cards";
 document.querySelectorAll("nav.tabs button").forEach(btn=>{
   btn.addEventListener("click", ()=>{
+    const prevTab = activeTab;
     activeTab = btn.dataset.tab;
+    if(prevTab === "quiz" && activeTab !== "quiz") cancelPendingAdvances();
     document.querySelectorAll("nav.tabs button").forEach(b=>b.classList.toggle("active", b===btn));
     document.querySelectorAll("section.panel").forEach(s=>s.classList.toggle("active", s.id === "tab-"+activeTab));
     if(activeTab === "bin") renderBin();
@@ -898,6 +988,7 @@ document.querySelectorAll("nav.tabs button").forEach(btn=>{
       else speak(quizCurrent.word.w);
     }
     if(activeTab === "quiz" && quizMode === "orchard" && !session && !wrongSession) renderOrchard();
+    if(prevTab !== "quiz" && activeTab === "quiz") resumePendingAdvance();
     if(activeTab === "cards") autoSpeakCurrent();
     window.scrollTo({top:0, behavior:"smooth"});
   });
@@ -999,35 +1090,85 @@ let quizCurrent = null, quizAnswered = false, lastQuizKey = null, quizTypeIdx = 
 function renderQuizScore(){
   const acc = stats.quizTotal ? Math.round(stats.quizCorrect/stats.quizTotal*100) : 0;
   const review = $("reviewLearnedToggle") && $("reviewLearnedToggle").checked;
+  const excludeMastered = review && $("excludeMasteredToggle") && $("excludeMasteredToggle").checked;
   const level = $("quizLevelFilter") ? $("quizLevelFilter").value : "";
+  const range = quizPlotRange();
   $("quizScore").innerHTML = "累計答對 <b>" + stats.quizCorrect + "</b> / " + stats.quizTotal +
     " 題（正確率 " + acc + "%）・程度：<b>" + (level || "全部") + "</b>・" +
-    (review ? "複習模式：從<b>已學過</b>的單字出題，可重複複習"
+    (review ? "複習模式：從<b>已學過</b>的單字出題" +
+        (excludeMastered ? "（<b>不包含已熟記</b>）" : "（包含已熟記）") + "，可重複複習"
             : "題目從<b>尚未熟悉</b>的單字出題") +
+    (range ? "・地塊範圍：<b>第 " + range.from + "–" + range.to + " 塊</b>" : "") +
     "・3 個干擾選項優先用學過的單字";
 }
+/* 自由測驗地塊範圍：讀輸入框並驗證（起<=迄自動對調、超出自動修正），
+   回傳 {from,to}（1-based，含兩端）或 null（未設定／只填一邊）。
+   選單一程度時以該程度果園地塊數為上限；全部程度時各程度同編號地塊都算。 */
+function quizPlotRange(){
+  const fromEl = $("quizPlotFrom"), toEl = $("quizPlotTo");
+  if(!fromEl || !toEl) return null;
+  let from = parseInt(fromEl.value, 10), to = parseInt(toEl.value, 10);
+  if(!Number.isFinite(from) || !Number.isFinite(to)) return null;
+  const level = $("quizLevelFilter") ? $("quizLevelFilter").value : "";
+  const maxPlot = level ? Math.max(1, plotsForLevel(level).length)
+    : Math.max(1, ...["A1","A2","B1","B2","C1","片語初級","片語中級","片語高級","字根","自訂"]
+        .map(l=>plotsForLevel(l).length));
+  from = Math.min(Math.max(1, from), maxPlot);
+  to = Math.min(Math.max(1, to), maxPlot);
+  if(from > to) [from, to] = [to, from];
+  if(String(from) !== fromEl.value) fromEl.value = from;
+  if(String(to) !== toEl.value) toEl.value = to;
+  return {from, to};
+}
+/* 單字所屬地塊編號（1-based，依其程度果園每 10 個一塊）；查不到回傳 null */
+function plotIndexMap(){
+  const m = new Map();
+  for(const plot of allPlots())
+    for(const w of plot.words)
+      if(!m.has(keyOf(w.w))) m.set(keyOf(w.w), plot.index + 1);
+  return m;
+}
+function syncFreeQuizSettingsUI(){
+  $("excludeMasteredToggle").checked = !!settings.freeQuizExcludeMastered;
+  $("excludeMasteredToggle").disabled = !$("reviewLearnedToggle").checked;
+  $("quizPlotFrom").value = settings.freeQuizPlotFrom || "";
+  $("quizPlotTo").value = settings.freeQuizPlotTo || "";
+}
 function newQuiz(){
-  clearTimeout(quizAutoTimer);
+  if(quizAutoCancel) quizAutoCancel();
   renderQuizScore();
   /* 程度篩選：只從符合所選程度的單字出題（全部 = 不限程度）。
      一般模式抽尚未熟記的；複習模式抽已學過的（含已熟記）。 */
   const level = $("quizLevelFilter").value;
   const inLevel = w => !level || w.level === level;
   const review = $("reviewLearnedToggle").checked;
+  const excludeMastered = review && $("excludeMasteredToggle").checked;
+  const range = quizPlotRange();
   let pool;
   if(review){
     const learned = learnedWords();
     if(learned.length){
       pool = learned.filter(inLevel);
+      /* 複習時不包含已熟記：只留學過但還沒熟記的 */
+      if(excludeMastered) pool = pool.filter(w=>!mastered.has(keyOf(w.w)));
     } else {
       /* 完全還沒有學過的單字：維持原本行為，自動關閉複習開關並提示 */
       $("reviewLearnedToggle").checked = false;
+      syncFreeQuizSettingsUI();
       toast("還沒有學過的單字，先去果園播種一塊地吧 🌱");
       renderQuizScore();
       pool = pendingWords().filter(inLevel);
     }
   } else {
-    pool = pendingWords().filter(inLevel);
+    pool = pendingWords().filter(inLevel);   /* 一般模式維持已熟記排除 */
+  }
+  /* 地塊範圍：只抽範圍內地塊的單字（一般／複習模式都適用） */
+  if(range){
+    const idxMap = plotIndexMap();
+    pool = pool.filter(w=>{
+      const idx = idxMap.get(keyOf(w.w));
+      return idx != null && idx >= range.from && idx <= range.to;
+    });
   }
   $("quizArea").style.display = pool.length ? "" : "none";
   $("quizEmpty").style.display = pool.length ? "none" : "";
@@ -1035,7 +1176,17 @@ function newQuiz(){
   if(!pool.length){
     /* 所選程度沒有符合條件的單字：友善提示，引導切換程度或調整開關 */
     const reviewing = $("reviewLearnedToggle").checked;
-    if(level && reviewing){
+    if(range || (reviewing && excludeMastered)){
+      $("quizEmptyTitle").textContent = "目前條件下沒有單字可以出題";
+      $("quizEmptyText").textContent = "目前的" +
+        [level ? "程度「" + level + "」" : null,
+         reviewing ? "複習已學過" : null,
+         reviewing && excludeMastered ? "不包含已熟記" : null,
+         range ? "地塊範圍第 " + range.from + "–" + range.to + " 塊" : null]
+          .filter(Boolean).join("＋") +
+        "條件下沒有符合的單字。可以放寬地塊範圍（或按「清除範圍」）、" +
+        "取消「不包含已熟記」，或切換程度再試。";
+    } else if(level && reviewing){
       $("quizEmptyTitle").textContent = "這個程度還沒有已學過的單字可以複習";
       $("quizEmptyText").textContent = "「" + level + "」程度目前尚無已學過（包含已熟記）的單字。" +
         "可以切換到其他程度，或關閉「🔁 複習已學過單字」改考尚未熟記的單字。";
@@ -1097,8 +1248,27 @@ function newQuiz(){
   if(qtype === "zh2listen") playPronunciationOptions(options, "#quizOptions");
   else speak(speakTextOf(word));   /* 英文題目一出現就自動發音，再選中文意思 */
 }
-$("reviewLearnedToggle").addEventListener("change", newQuiz);
+$("reviewLearnedToggle").addEventListener("change", ()=>{
+  syncFreeQuizSettingsUI(); newQuiz();
+});
+$("excludeMasteredToggle").addEventListener("change", e=>{
+  settings.freeQuizExcludeMastered = e.target.checked; persist(); newQuiz();
+});
+function onQuizPlotRangeChange(){
+  const range = quizPlotRange();   /* 驗證並自動修正輸入 */
+  settings.freeQuizPlotFrom = range ? range.from : null;
+  settings.freeQuizPlotTo = range ? range.to : null;
+  persist(); lastQuizKey = null; newQuiz();
+}
+$("quizPlotFrom").addEventListener("change", onQuizPlotRangeChange);
+$("quizPlotTo").addEventListener("change", onQuizPlotRangeChange);
+$("quizPlotRangeClear").addEventListener("click", ()=>{
+  $("quizPlotFrom").value = ""; $("quizPlotTo").value = "";
+  settings.freeQuizPlotFrom = null; settings.freeQuizPlotTo = null;
+  persist(); lastQuizKey = null; newQuiz();
+});
 $("quizLevelFilter").addEventListener("change", ()=>{ lastQuizKey = null; newQuiz(); });
+syncFreeQuizSettingsUI();   /* 還原上次的複習／地塊範圍設定 */
 function answerQuiz(btn, opt){
   if(quizAnswered || !quizCurrent) return;
   quizAnswered = true;
@@ -1125,15 +1295,14 @@ function answerQuiz(btn, opt){
       "（已加入錯題本 📕）";
     fb.className = "feedback no";
   }
-  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
-  if(quizCurrent.qtype === "zh2en") speak(speakTextOf(word));
-  /* 答完直接自動跳下一題，不用再按任何按鈕 */
-  clearTimeout(quizAutoTimer);
-  quizAutoTimer = setTimeout(()=>{
+  /* 答完（不論對錯、哪種題型，含看英文選中文）再播放一次正確單字的英文發音，
+     等發音播完（且至少停留答對 0.8 秒／答錯 1.8 秒）才自動跳下一題，不截斷發音 */
+  if(quizAutoCancel) quizAutoCancel();
+  quizAutoCancel = scheduleAdvanceAfterSpeech(speakTextOf(word), correct ? 800 : 1800, ()=>{
     if(activeTab === "quiz" && quizMode === "free") newQuiz();
-  }, correct ? 800 : 1800);
+  });
 }
-let quizAutoTimer = null;
+let quizAutoCancel = null;
 $("speakQuizBtn").addEventListener("click", ()=>{ if(quizCurrent) speak(speakTextOf(quizCurrent.word)); });
 
 
@@ -1374,6 +1543,8 @@ function duePlots(){
   return allPlots().filter(p=>plotInfo(p).due);
 }
 function setQuizMode(mode){
+  const prevMode = quizMode;
+  if(prevMode !== mode) cancelPendingAdvances();
   quizMode = mode;
   $("modeOrchardBtn").classList.toggle("active", mode === "orchard");
   $("modeFreeBtn").classList.toggle("active", mode === "free");
@@ -1389,11 +1560,24 @@ function setQuizMode(mode){
     else if(settings.autoSpeak) speak(speakTextOf(quizCurrent.word));
   }
   if(mode === "orchard" && !session && !wrongSession) renderOrchard();
+  if(prevMode !== mode) resumePendingAdvance();
 }
 $("modeOrchardBtn").addEventListener("click", ()=>setQuizMode("orchard"));
 $("modeFreeBtn").addEventListener("click", ()=>setQuizMode("free"));
 $("modeClozeBtn").addEventListener("click", ()=>setQuizMode("cloze"));
 
+/* 果園連續測驗保持畫面位置：一塊結束選下一塊、澆水接下一塊、今日任務接播種時，
+   不要捲到頁面最上面。作法是記住切換前錨點區塊在畫面中的位置（viewport top），
+   渲染下一題後只補償測驗區塊與錨點的位移，讓下一題出現在原畫面位置；
+   位移為 0 時完全不捲動。分頁切換不在此列，維持既有捲到頂部行為。 */
+function keepScrollAnchor(anchorEl, renderFn){
+  const beforeTop = anchorEl && anchorEl.getBoundingClientRect ?
+    anchorEl.getBoundingClientRect().top : null;
+  renderFn();
+  if(beforeTop === null || typeof window.scrollBy !== "function") return;
+  const delta = $("sessionArea").getBoundingClientRect().top - beforeTop;
+  if(Math.abs(delta) > 1) window.scrollBy(0, delta);
+}
 function renderOrchard(){
   const level = $("orchardLevel").value;
   const plots = plotsForLevel(level);
@@ -1481,7 +1665,7 @@ function renderPlotDetail(plot){
     info.done ? "🌲 再次複習（不影響排程）" : "🌿 提前練習（不影響排程）";
   startBtn.disabled = info.allMastered;
   if(info.allMastered) startBtn.textContent = "✅ 這塊地的單字都已熟記";
-  startBtn.addEventListener("click", ()=>startSession(plot));
+  startBtn.addEventListener("click", ()=>startSession(plot, null, {anchor:"detail"}));
   row.appendChild(startBtn);
   if(!info.allMastered){
     const markBtn = document.createElement("button"); markBtn.className = "btn";
@@ -1620,11 +1804,12 @@ function startWrongReview(){
   const typeCycle = ["en2zh", "zh2en"]; /* 例句填空改為獨立測驗，錯題複習不出挖空 */
   wrongSession = {queue:entries.map(e=>e.word), idx:0, total:entries.length,
     removed:0, typeIdx:0, typeCycle, answered:false};
-  $("orchardHome").style.display = "none";
-  $("sessionArea").style.display = "";
-  $("sessionQuitBtn").textContent = "⬅ 先離開（已移除的錯題會保存）";
-  renderWrongStep();
-  window.scrollTo({top:0, behavior:"smooth"});
+  keepScrollAnchor($("wrongBookArea"), ()=>{
+    $("orchardHome").style.display = "none";
+    $("sessionArea").style.display = "";
+    $("sessionQuitBtn").textContent = "⬅ 先離開（已移除的錯題會保存）";
+    renderWrongStep();
+  });
 }
 function renderWrongStep(){
   const ws = wrongSession;
@@ -1688,12 +1873,15 @@ function answerWrong(btn, opt, options){
     "🎉 答對了！" + w.w + " = " + w.zh + "（已從錯題本移除 ✅）" :
     "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + "（等一下會再考一次）";
   fb.className = "feedback " + (correct ? "ok" : "no");
-  if(qtype === "zh2en") speak(speakTextOf(w));
-  clearTimeout(sessionAutoTimer);
+  /* 答完再唸一次正確單字（含看英文選中文），等發音播完才跳下一題 */
+  ws.pendingAdvance = true;
+  if(sessionAutoCancel) sessionAutoCancel();
   const thisWs = ws;
-  sessionAutoTimer = setTimeout(()=>{
-    if(wrongSession === thisWs){ ws.idx++; renderWrongStep(); }
-  }, correct ? 800 : 1800);
+  sessionAutoCancel = scheduleAdvanceAfterSpeech(speakTextOf(w), correct ? 800 : 1800, ()=>{
+    if(wrongSession === thisWs && quizMode === "orchard" && activeTab === "quiz"){
+      ws.pendingAdvance = false; ws.idx++; renderWrongStep();
+    }
+  });
 }
 function finishWrongReview(){
   const ws = wrongSession;
@@ -1718,7 +1906,7 @@ function finishWrongReview(){
 
 /* ----- 播種／澆水 session：先認識 2 個字 → 馬上小測驗 → 滾動加入新字 → 總複習 ----- */
 const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen"]; /* 例句填空改為獨立測驗，果園不出挖空 */
-function startSession(plot, chain){
+function startSession(plot, chain, opts){
   const info = plotInfo(plot);
   const words = plot.words.filter(w=>!mastered.has(keyOf(w.w)));
   if(!words.length){ toast("這塊地的單字都已熟記了 🎉"); return; }
@@ -1755,13 +1943,20 @@ function startSession(plot, chain){
   session = {plot, mode, words, steps, idx:0, firstTotal:0, firstCorrect:0, finished:false,
     todayTask: !!(chain && chain.todayTask),
     chain: mode === "water" ? chain : null};
-  $("orchardHome").style.display = "none";
-  $("sessionArea").style.display = "";
-  $("sessionQuitBtn").textContent = mode === "water"
-    ? "⬅ 先離開（已澆好的地會保存，這塊下次再澆）"
-    : "⬅ 先離開（這次進度不保存）";
-  renderStep();
-  if(!(chain && chain.done > 0)) window.scrollTo({top:0, behavior:"smooth"});
+  /* 保持原畫面位置，不捲到最上面：連續流程（上一塊完成畫面／澆水無縫接下一塊／
+     今日任務澆水接播種）以測驗區塊本身為錨點；從地塊詳情選下一塊開始時，
+     以地塊詳情卡為錨點，讓第一題出現在詳情卡原本的畫面位置；
+     從果園首頁按鈕開始時以果園首頁頂部為錨點（與測驗區塊同位置，幾乎不捲動）。 */
+  const anchorEl = $("sessionArea").style.display !== "none" ? $("sessionArea") :
+    (opts && opts.anchor === "detail" ? $("plotDetail") : $("orchardHome"));
+  keepScrollAnchor(anchorEl, ()=>{
+    $("orchardHome").style.display = "none";
+    $("sessionArea").style.display = "";
+    $("sessionQuitBtn").textContent = mode === "water"
+      ? "⬅ 先離開（已澆好的地會保存，這塊下次再澆）"
+      : "⬅ 先離開（這次進度不保存）";
+    renderStep();
+  });
 }
 function sessionNext(){
   session.idx++;
@@ -1948,17 +2143,21 @@ function answerStep(btn, opt, options){
     fb.className = "feedback no";
     session.steps.push({kind:"quiz", word:w, qtype:step.qtype, phase:"🔁 錯題重考", firstAttempt:false});
   }
-  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
-  if(step.qtype === "zh2en") speak(speakTextOf(w));
+  /* 答完（不論對錯、哪種題型，含看英文選中文）再播放一次正確單字的英文發音，
+     等發音播完（且至少停留答對 0.8 秒／答錯 1.8 秒）才自動跳下一題，不截斷發音 */
   $("sessionActions").innerHTML = "";
-  /* 答完直接自動跳下一題，不用再按任何按鈕 */
-  clearTimeout(sessionAutoTimer);
+  session.pendingAdvance = true;
+  if(sessionAutoCancel) sessionAutoCancel();
   const thisSession = session;
-  sessionAutoTimer = setTimeout(()=>{
-    if(session === thisSession && !session.finished) sessionNext();
-  }, correct ? 800 : 1800);
+  sessionAutoCancel = scheduleAdvanceAfterSpeech(speakTextOf(w), correct ? 800 : 1800, ()=>{
+    if(session === thisSession && !session.finished &&
+       quizMode === "orchard" && activeTab === "quiz"){
+      session.pendingAdvance = false;
+      sessionNext();
+    }
+  });
 }
-let sessionAutoTimer = null;
+let sessionAutoCancel = null;
 function finishSession(){
   const plot = session.plot, mode = session.mode;
   markStudyDay(); persist(); updateStats();
@@ -2062,7 +2261,8 @@ function finishSession(){
   $("sessionQuitBtn").textContent = "🌳 回果園";
 }
 function quitSession(){
-  clearTimeout(sessionAutoTimer);
+  if(sessionAutoCancel) sessionAutoCancel();
+  cancelSpeakSequence();
   session = null;
   wrongSession = null;
   $("sessionArea").style.display = "none";
@@ -2262,12 +2462,45 @@ function renderCustomList(){
 }
 
 /* ---------- 進度備份 ---------- */
+function progressCounts(masteredCount, customCount, plotsObj){
+  return {mastered: masteredCount, custom: customCount,
+    plots: (plotsObj && typeof plotsObj === "object") ? Object.keys(plotsObj).length : 0};
+}
+function currentProgressCounts(){
+  return progressCounts(mastered.size, customWords.length, plotProgress);
+}
+function backupProgressCounts(data){
+  return progressCounts(data.mastered.length,
+    Array.isArray(data.custom) ? data.custom.length : 0, data.plots);
+}
+function isEmptyProgress(c){ return c.mastered === 0 && c.custom === 0 && c.plots === 0; }
+function formatExportedAt(iso){
+  const d = new Date(iso);
+  if(!iso || isNaN(d.getTime())) return "未知";
+  const p = n => String(n).padStart(2, "0");
+  return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) +
+    " " + p(d.getHours()) + ":" + p(d.getMinutes());
+}
+function backupFilename(){
+  const d = new Date(), p = n => String(n).padStart(2, "0");
+  return "vocab-progress-backup-" + d.getFullYear() + p(d.getMonth() + 1) + p(d.getDate()) +
+    "-" + p(d.getHours()) + p(d.getMinutes()) + ".json";
+}
 $("backupBtn").addEventListener("click", ()=>{
-  download("vocab-progress-backup.json", JSON.stringify({
+  const c = currentProgressCounts();
+  if(isEmptyProgress(c) &&
+     !confirm("目前這台裝置的進度是空的（已熟記 0 個、自訂單字 0 個、地塊 0 塊），" +
+       "匯出的會是空備份，拿去還原也沒有進度。\n\n" +
+       "請確認你是在平常學習的那個瀏覽器／主畫面捷徑裡匯出。確定還是要下載空備份嗎？")){
+    $("backupResult").textContent = "已取消下載空備份。請在平常學習的那個瀏覽器／主畫面捷徑裡匯出，進度才會在裡面。";
+    return;
+  }
+  download(backupFilename(), JSON.stringify({
     type:"personal-vocab-backup", version:1, exportedAt:new Date().toISOString(),
     mastered:[...mastered], custom:customWords, stats, plots:plotProgress, settings
   }, null, 2));
-  $("backupResult").textContent = "✅ 已下載進度備份（已熟記 " + mastered.size + " 個、自訂單字 " + customWords.length + " 個）。";
+  $("backupResult").textContent = "✅ 已下載進度備份（已熟記 " + c.mastered +
+    " 個、自訂單字 " + c.custom + " 個、地塊 " + c.plots + " 塊）。";
 });
 $("restoreFile").addEventListener("change", e=>{
   const f = e.target.files[0]; if(!f) return;
@@ -2275,18 +2508,47 @@ $("restoreFile").addEventListener("change", e=>{
     try{
       const data = JSON.parse(t);
       if(data.type !== "personal-vocab-backup" || !Array.isArray(data.mastered)) throw new Error("format");
-      if(!confirm("還原備份會取代目前這台裝置的已熟記清單與自訂單字，確定嗎？")) return;
+      const bc = backupProgressCounts(data), cc = currentProgressCounts();
+      const exported = formatExportedAt(data.exportedAt);
+      if(isEmptyProgress(bc)){
+        $("backupResult").textContent = "🛑 這份備份是空的（已熟記 0 個、自訂單字 0 個、地塊 0 塊，匯出時間 " +
+          exported + "），已擋下、沒有還原，目前進度不受影響。" +
+          "它可能是從進度為空的瀏覽器／捷徑匯出的，請確認匯出的是平常學習的那個捷徑／瀏覽器。";
+        return;
+      }
+      let msg = "還原備份會取代目前這台裝置的進度，請先核對：\n\n" +
+        "備份檔（匯出時間 " + exported + "）：已熟記 " + bc.mastered +
+        " 個、自訂單字 " + bc.custom + " 個、地塊 " + bc.plots + " 塊\n" +
+        "目前這台裝置：已熟記 " + cc.mastered + " 個、自訂單字 " + cc.custom +
+        " 個、地塊 " + cc.plots + " 塊\n\n確定要用這份備份取代目前進度嗎？";
+      if(cc.mastered > 0 && bc.mastered < cc.mastered)
+        msg += "\n\n⚠️ 注意：備份的已熟記（" + bc.mastered + " 個）比目前（" +
+          cc.mastered + " 個）少，還原後熟記數量會變少。";
+      if(!confirm(msg)){
+        $("backupResult").textContent = "已取消還原，目前進度不變。";
+        return;
+      }
+      if(cc.mastered > 0 && bc.mastered < cc.mastered &&
+         !confirm("再次確認：真的要用已熟記 " + bc.mastered + " 個的備份，" +
+           "取代目前已熟記 " + cc.mastered + " 個的進度嗎？")){
+        $("backupResult").textContent = "已取消還原，目前進度不變。";
+        return;
+      }
       mastered = new Set(data.mastered.map(keyOf));
       customWords = (Array.isArray(data.custom) ? data.custom : []).map(normalizeWord).filter(Boolean);
       if(data.stats) stats = Object.assign({quizCorrect:0, quizTotal:0, practiced:0}, data.stats);
       ensureStatsFields();
       if(data.plots && typeof data.plots === "object") plotProgress = data.plots;
-      if(data.settings) settings = Object.assign({autoSpeak:true}, data.settings);
+      if(data.settings) settings = Object.assign({autoSpeak:true, freeQuizExcludeMastered:false,
+        freeQuizPlotFrom:null, freeQuizPlotTo:null}, data.settings);
       $("autoSpeakToggle").checked = !!settings.autoSpeak;
+      syncFreeQuizSettingsUI();
       persist(); updateStats(); rebuildDeck(); renderCustomList(); renderBin(); renderOrchard(); newQuiz();
       clozeCache.clear(); clozeRetryQueue = []; clozeCurrent = null;
       if(quizMode === "cloze") newClozeQuiz();
-      $("backupResult").textContent = "✅ 進度已還原（已熟記 " + mastered.size + " 個、自訂單字 " + customWords.length + " 個）。";
+      $("backupResult").textContent = "✅ 進度已還原（備份匯出時間 " + exported +
+        "；已熟記 " + mastered.size + " 個、自訂單字 " + customWords.length +
+        " 個、地塊 " + Object.keys(plotProgress).length + " 塊）。";
     }catch(err){
       $("backupResult").textContent = "❌ 這不是有效的進度備份檔。";
     }
