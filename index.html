@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="app-version" content="2026.12.19-2">
+<meta name="app-version" content="2026.12.19-4">
 <title>個人單字庫｜單字卡・測驗・已熟記排除</title>
 <style>
   :root{
@@ -212,9 +212,11 @@
       <span class="pill pending">待學習 <b id="statPending">–</b></span>
       <span class="pill done">已熟記 <b id="statMastered">–</b></span>
       <span class="pill">總單字 <b id="statTotal">–</b></span>
+      <span class="pill">🔥 連續學習 <b id="statStreak">0</b> 天</span>
     </div>
     <div class="progress"><div id="progressBar"></div></div>
     <div class="progress-label" id="progressLabel"></div>
+    <div class="progress-label" id="studySummary"></div>
   </header>
 
   <nav class="tabs" role="tablist">
@@ -324,6 +326,21 @@
         果園</label>
         <button class="btn primary" id="waterTodayBtn">💧 澆今天到期的地塊</button>
       </div>
+      <div class="controls">
+        <button class="btn primary big" id="todayTaskBtn">▶ 開始今日學習</button>
+        <label>今天播種類別
+          <select id="todayLevel">
+            <option value="A1">A1 入門</option><option value="A2">A2 基礎</option>
+            <option value="B1">B1 中級</option><option value="B2">B2 中高級</option>
+            <option value="C1">C1 高級</option><option value="片語初級">片語初級</option>
+            <option value="片語中級">片語中級</option><option value="片語高級">片語高級</option>
+            <option value="字根">字根字首字尾</option><option value="自訂">自訂單字</option>
+          </select>
+        </label>
+        <button class="btn" id="wrongBookBtn">📕 錯題本（0）</button>
+      </div>
+      <p style="text-align:center;color:var(--muted);margin:0 0 4px;font-size:15px" id="todayTaskNote"></p>
+      <div id="wrongBookArea" style="display:none"></div>
       <p style="text-align:center;color:var(--muted);margin:0 0 4px;font-size:15px">
         每塊地 10 個單字，1 個果園最多 100 塊地。點一塊地開始播種，之後依記憶曲線在第 2、4、8、15、22、30 天回來澆水複習，完成就收穫字彙果 🍎
       </p>
@@ -491,6 +508,13 @@ function saveJSON(key, value){
 let mastered = new Set(loadJSON(LS.mastered, []));
 let customWords = loadJSON(LS.custom, []);
 let stats = Object.assign({quizCorrect:0, quizTotal:0, practiced:0}, loadJSON(LS.stats, {}));
+/* 新欄位（錯題本/學習天數/本週熟記）放在既有 stats 結構內，舊存檔自動補預設值 */
+function ensureStatsFields(){
+  if(!stats.wrongBook || typeof stats.wrongBook !== "object" || Array.isArray(stats.wrongBook)) stats.wrongBook = {};
+  if(!stats.studyDays || typeof stats.studyDays !== "object" || Array.isArray(stats.studyDays)) stats.studyDays = {};
+  if(!stats.masteredLog || typeof stats.masteredLog !== "object" || Array.isArray(stats.masteredLog)) stats.masteredLog = {};
+}
+ensureStatsFields();
 let settings = Object.assign({autoSpeak:true}, loadJSON(LS.settings, {}));
 let plotProgress = loadJSON(LS.plots, {});
 
@@ -556,6 +580,152 @@ function persist(){
   saveJSON(LS.settings, settings);
   saveJSON(LS.plots, plotProgress);
 }
+/* ---------- 錯題本／學習天數（存 stats 新欄位） ---------- */
+function markStudyDay(){ ensureStatsFields(); stats.studyDays[todayStr()] = true; }
+function recordWrong(word){
+  if(!word || mastered.has(keyOf(word.w))) return;
+  ensureStatsFields();
+  const k = keyOf(word.w);
+  const e = stats.wrongBook[k] || {count:0};
+  e.count = (e.count || 0) + 1;
+  e.last = todayStr();
+  e.word = {w:word.w, p:word.p || "", pos:word.pos || "", zh:word.zh || "",
+    ex:word.ex || "", exZh:word.exZh || "", level:word.level || "自訂", custom:!!word.custom};
+  stats.wrongBook[k] = e;
+}
+function removeWrong(word){ ensureStatsFields(); delete stats.wrongBook[keyOf(word.w || word)]; }
+function wrongEntries(){
+  ensureStatsFields();
+  const map = wordMap();
+  return Object.entries(stats.wrongBook)
+    .filter(([k])=>!mastered.has(k))
+    .map(([k,e])=>({key:k, count:e.count || 1, last:e.last || "",
+      word:map.get(k) || e.word || {w:k, zh:"", level:"自訂", ex:"", exZh:""}}))
+    .sort((a,b)=>b.count - a.count || String(b.last).localeCompare(String(a.last)));
+}
+function markMastered(word){
+  const k = keyOf(word.w || word);
+  if(!mastered.has(k)){
+    mastered.add(k);
+    ensureStatsFields();
+    const t = todayStr();
+    stats.masteredLog[t] = (stats.masteredLog[t] || 0) + 1;
+  }
+  removeWrong(k);
+}
+function calcStreak(){
+  ensureStatsFields();
+  const today = todayStr();
+  const todayDone = !!stats.studyDays[today];
+  let cursor = todayDone ? today : addDaysStr(today, -1);
+  let days = 0;
+  while(stats.studyDays[cursor]){ days++; cursor = addDaysStr(cursor, -1); }
+  return {days, todayDone};
+}
+function weeklyMastered(){
+  ensureStatsFields();
+  const now = new Date();
+  const mondayOffset = (now.getDay() + 6) % 7; /* 週一為一週開始 */
+  let sum = 0;
+  for(let i=0;i<=mondayOffset;i++) sum += stats.masteredLog[addDaysStr(todayStr(), i - mondayOffset)] || 0;
+  return sum;
+}
+/* ---------- 例句挖空 ---------- */
+const IRREGULAR = {be:["am","is","are","was","were","been","being"],have:["has","had","having"],
+  do:["does","did","done","doing"],go:["went","gone","going","goes"],take:["took","taken","taking","takes"],
+  make:["made","making","makes"],see:["saw","seen","seeing","sees"],come:["came","coming","comes"],
+  get:["got","gotten","getting","gets"],buy:["bought","buying","buys"],think:["thought","thinking","thinks"],
+  teach:["taught","teaching","teaches"],bring:["brought","bringing","brings"],catch:["caught","catching","catches"],
+  speak:["spoke","spoken","speaking","speaks"],write:["wrote","written","writing","writes"],
+  run:["ran","running","runs"],swim:["swam","swimming","swims"],begin:["began","begun","beginning","begins"],
+  drink:["drank","drunk","drinking","drinks"],eat:["ate","eaten","eating","eats"],
+  give:["gave","given","giving","gives"],find:["found","finding","finds"],leave:["left","leaving","leaves"],
+  feel:["felt","feeling","feels"],keep:["kept","keeping","keeps"],sleep:["slept","sleeping","sleeps"],
+  meet:["met","meeting","meets"],sit:["sat","sitting","sits"],stand:["stood","standing","stands"],
+  understand:["understood","understanding","understands"],choose:["chose","chosen","choosing","chooses"],
+  drive:["drove","driven","driving","drives"],forget:["forgot","forgotten","forgetting","forgets"],
+  grow:["grew","grown","growing","grows"],know:["knew","known","knowing","knows"],
+  throw:["threw","thrown","throwing","throws"],wear:["wore","worn","wearing","wears"],
+  break:["broke","broken","breaking","breaks"],say:["said","saying","says"],pay:["paid","paying","pays"],
+  sell:["sold","selling","sells"],tell:["told","telling","tells"],send:["sent","sending","sends"],
+  build:["built","building","builds"],spend:["spent","spending","spends"],lose:["lost","losing","loses"],
+  win:["won","winning","wins"],draw:["drew","drawn","drawing","draws"],fall:["fell","fallen","falling","falls"],
+  fly:["flew","flown","flying","flies"],hear:["heard","hearing","hears"],hold:["held","holding","holds"],
+  lend:["lent","lending","lends"],read:["reading","reads"],child:["children"],man:["men"],
+  woman:["women"],foot:["feet"],tooth:["teeth"],mouse:["mice"],person:["people"],
+  good:["better","best"],bad:["worse","worst"],shine:["shone","shining","shines"],
+  fight:["fought","fighting","fights"],hide:["hid","hidden","hiding","hides"],
+  steal:["stole","stolen","stealing","steals"],bite:["bit","bitten","biting","bites"],
+  freeze:["froze","frozen","freezing","freezes"],wake:["woke","woken","waking","wakes"],
+  ride:["rode","ridden","riding","rides"],ring:["rang","rung","ringing","rings"],
+  sing:["sang","sung","singing","sings"],shake:["shook","shaken","shaking","shakes"],
+  tear:["tore","torn","tearing","tears"],blow:["blew","blown","blowing","blows"],
+  hang:["hung","hanging","hangs"],shoot:["shot","shooting","shoots"],
+  stick:["stuck","sticking","sticks"],dig:["dug","digging","digs"],
+  feed:["fed","feeding","feeds"],lead:["led","leading","leads"],
+  deal:["dealt","dealing","deals"],mean:["meant","meaning","means"],
+  sweep:["swept","sweeping","sweeps"],seek:["sought","seeking","seeks"],
+  slide:["slid","sliding","slides"],spin:["spun","spinning","spins"],
+  sting:["stung","stinging","stings"],swing:["swung","swinging","swings"],
+  rise:["rose","risen","rising","rises"],lay:["laid","laying","lays"],
+  flee:["fled","fleeing","flees"],forgive:["forgave","forgiven","forgiving","forgives"],
+  overcome:["overcame","overcoming","overcomes"],arise:["arose","arisen","arising","arises"],
+  bear:["bore","born","bearing","bears"],bend:["bent","bending","bends"],
+  bind:["bound","binding","binds"],cling:["clung","clinging","clings"],
+  creep:["crept","creeping","creeps"],dive:["dove","diving","dives"],
+  grind:["ground","grinding","grinds"],kneel:["knelt","kneeling","kneels"],
+  leap:["leapt","leaping","leaps"],light:["lit","lighting","lights"],
+  shrink:["shrank","shrunk","shrinking","shrinks"],sink:["sank","sunk","sinking","sinks"],
+  spring:["sprang","sprung","springing","springs"],stink:["stank","stunk","stinking","stinks"],
+  strike:["struck","striking","strikes"],swear:["swore","sworn","swearing","swears"],
+  swell:["swollen","swelling","swells"],weave:["wove","woven","weaving","weaves"],
+  weep:["wept","weeping","weeps"],wind:["wound","winding","winds"],
+  withdraw:["withdrew","withdrawn","withdrawing","withdraws"],wring:["wrung","wringing","wrings"],
+  burn:["burnt","burning","burns"],dream:["dreamt","dreaming","dreams"],
+  learn:["learnt","learning","learns"],smell:["smelt","smelling","smells"],
+  spell:["spelt","spelling","spells"],spill:["spilt","spilling","spills"]};
+function wordVariants(w){
+  const base = String(w).toLowerCase();
+  const out = new Set([base, ...(IRREGULAR[base] || [])]);
+  out.add(base + "s"); out.add(base + "es"); out.add(base + "ed"); out.add(base + "d");
+  out.add(base + "ing"); out.add(base + "er"); out.add(base + "est"); out.add(base + "ly");
+  if(base.endsWith("e")){ out.add(base.slice(0,-1) + "ing"); out.add(base.slice(0,-1) + "ed"); }
+  if(/[^aeiou]y$/.test(base)){ out.add(base.slice(0,-1) + "ies"); out.add(base.slice(0,-1) + "ied"); out.add(base.slice(0,-1) + "ily"); }
+  if(/[^aeiou][aeiou][^aeiouwxy]$/.test(base)){
+    const dbl = base + base.slice(-1);
+    out.add(dbl + "ing"); out.add(dbl + "ed"); out.add(dbl + "er"); out.add(dbl + "est");
+  }
+  return [...out].sort((a,b)=>b.length - a.length);
+}
+function escRe(t){ return t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+function clozeText(word){
+  if(!word || !word.ex || word.level === "字根" || word.mnemonic || word.family) return null;
+  const ex = String(word.ex);
+  const target = String(word.w).trim();
+  if(target.includes("/")){
+    for(const alt of target.split("/")){
+      const r = clozeText(Object.assign({}, word, {w:alt.trim()}));
+      if(r) return r;
+    }
+    return null;
+  }
+  const parts = target.split(/\s+/);
+  let patterns = [];
+  if(parts.length > 1){
+    /* 片語：整組挖空；允許動詞片語中間插入受詞（pick me up），be/have 動詞變化 */
+    const firstVars = wordVariants(parts[0]).map(escRe).join("|");
+    const rest = parts.slice(1).map(escRe).join("\\s+");
+    patterns.push(new RegExp("(?<![A-Za-z])(?:" + firstVars + ")\\s+" + rest + "(?![A-Za-z])", "i"));
+    patterns.push(new RegExp("(?<![A-Za-z])(?:" + firstVars + ")\\s+(?:\\S+\\s+){1,2}?" + rest + "(?![A-Za-z])", "i"));
+  } else {
+    patterns.push(new RegExp("(?<![A-Za-z])(?:" + wordVariants(target).map(escRe).join("|") + ")(?![A-Za-z])", "i"));
+  }
+  for(const re of patterns){
+    const m = ex.match(re);
+    if(m) return {text:ex.replace(re, "______"), matched:m[0]};
+  }
+  return null;
+}
 function updateStats(){
   const total = allWords().length;
   const done = allWords().filter(w=>mastered.has(keyOf(w.w))).length;
@@ -566,6 +736,12 @@ function updateStats(){
   $("progressBar").style.width = pct + "%";
   $("progressLabel").textContent = "已熟記進度 " + pct + "%";
   $("customCount").textContent = customWords.length.toLocaleString();
+  const streak = calcStreak();
+  $("statStreak").textContent = streak.days;
+  $("studySummary").textContent = "🔥 連續學習 " + streak.days + " 天" +
+    (streak.todayDone ? "（今天已學習 ✅）" : "（今天還沒學，學一下延續下去）") +
+    "・本週新熟記 " + weeklyMastered() + " 個" +
+    "・📕 錯題本 " + wrongEntries().length + " 個";
 }
 
 /* ---------- 語音發音（Web Speech API，美式） ---------- */
@@ -663,7 +839,7 @@ document.querySelectorAll("nav.tabs button").forEach(btn=>{
       if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
       else speak(quizCurrent.word.w);
     }
-    if(activeTab === "quiz" && quizMode === "orchard" && !session) renderOrchard();
+    if(activeTab === "quiz" && quizMode === "orchard" && !session && !wrongSession) renderOrchard();
     if(activeTab === "cards") autoSpeakCurrent();
     window.scrollTo({top:0, behavior:"smooth"});
   });
@@ -746,7 +922,7 @@ $("goBinBtn").addEventListener("click", ()=>goTab("bin"));
 
 $("knownBtn").addEventListener("click", ()=>{
   const w = currentCard(); if(!w) return;
-  mastered.add(keyOf(w.w));
+  markMastered(w);
   persist(); updateStats();
   deck.splice(cardIndex, 1);               /* 立即從待學習清單排除 */
   if(cardIndex >= deck.length) cardIndex = 0;
@@ -824,18 +1000,24 @@ function newQuiz(){
   if(!candidates.length) candidates = pool;
   const word = candidates[Math.floor(Math.random()*candidates.length)];
   lastQuizKey = keyOf(word.w);
-  /* 題型輪替：看英文選中文 → 聽發音選中文；3 個干擾選項優先用學過的單字 */
-  const qtype = (quizTypeIdx++ % 2 === 0) ? "en2zh" : "zh2listen";
+  /* 題型輪替：看英文選中文 → 看中文選發音 → 看英文選中文 → 例句挖空（無例句/找不到變形就改出看英文選中文） */
+  let qtype = ["en2zh", "zh2listen", "en2zh", "cloze"][quizTypeIdx++ % 4];
+  const cloze = qtype === "cloze" ? clozeText(word) : null;
+  if(qtype === "cloze" && !cloze) qtype = "en2zh";
   const options = shuffle([word].concat(pickDistractors(word, qtype, word.level, qtype === "zh2listen" ? 2 : 3)));
-  quizCurrent = {word, options, qtype};
+  quizCurrent = {word, options, qtype, cloze};
   $("freeQuizArea").dataset.qtype = qtype;
-  $("quizWord").textContent = qtype === "zh2listen" ? word.zh : word.w;
-  $("quizPhonetic").textContent = qtype === "zh2listen" ? "" : (word.p || "");
-  $("speakQuizBtn").style.display = qtype === "zh2listen" ? "none" : "";
+  $("quizWord").textContent = qtype === "zh2listen" ? word.zh :
+    qtype === "cloze" ? cloze.text : word.w;
+  $("quizWord").style.fontSize = qtype === "cloze" ? "26px" : "";
+  $("quizPhonetic").textContent = (qtype === "zh2listen" || qtype === "cloze") ? "" : (word.p || "");
+  $("speakQuizBtn").style.display = (qtype === "zh2listen" || qtype === "cloze") ? "none" : "";
   $("quizPos").textContent = word.pos || "—";
   $("quizLevel").textContent = word.level || "自訂";
   $("quizPromptText").textContent = qtype === "zh2listen"
     ? "題目是上面的中文意思：3 個發音選項會自動依序播放（亮起來的就是正在播放的），也可點喇叭重聽個別選項，選出符合題目意思的那個發音"
+    : qtype === "cloze"
+    ? "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）"
     : "這個單字的中文意思是？（鍵盤 1–4 也可作答）";
   $("quizFeedback").textContent = "";
   $("quizFeedback").className = "feedback";
@@ -843,7 +1025,8 @@ function newQuiz(){
   options.forEach((opt, i)=>{
     const b = document.createElement("button");
     b.className = "option";
-    b.textContent = (i+1) + ". " + (qtype === "zh2listen" ? "選這個發音" : opt.zh);
+    b.textContent = (i+1) + ". " + (qtype === "zh2listen" ? "選這個發音" :
+      qtype === "cloze" ? opt.w : opt.zh);
     b.addEventListener("click", ()=>answerQuiz(b, opt));
     if(qtype === "zh2listen"){
       const row = document.createElement("div"); row.className = "option-row";
@@ -859,7 +1042,7 @@ function newQuiz(){
   /* 圖卡一出現就自動播放發音（跟單字卡一樣）；
      看中文選發音題則自動依序播放 3 個選項的發音 */
   if(qtype === "zh2listen") playPronunciationOptions(options, "#quizOptions");
-  else speak(speakTextOf(word));   /* 英文題目一出現就自動發音，再選中文意思 */
+  else if(qtype !== "cloze") speak(speakTextOf(word));   /* 英文題目一出現就自動發音，再選中文意思 */
 }
 $("reviewLearnedToggle").addEventListener("change", newQuiz);
 $("quizLevelFilter").addEventListener("change", ()=>{ lastQuizKey = null; newQuiz(); });
@@ -871,27 +1054,35 @@ function answerQuiz(btn, opt){
   const word = quizCurrent.word;
   const correct = keyOf(opt.w) === keyOf(word.w);
   stats.quizTotal++; if(correct) stats.quizCorrect++;
-  persist(); renderQuizScore();
+  if(!correct) recordWrong(word);
+  markStudyDay();
+  persist(); renderQuizScore(); updateStats();
   document.querySelectorAll("#quizOptions .option").forEach((b, i)=>{
     b.disabled = true;
     if(keyOf(quizCurrent.options[i].w) === keyOf(word.w)) b.classList.add("correct");
     else if(b === btn) b.classList.add("wrong");
   });
   const fb = $("quizFeedback");
+  const clozeNote = quizCurrent.qtype === "cloze" && word.ex ?
+    "\n" + word.ex + (word.exZh ? "（" + word.exZh + "）" : "") : "";
+  fb.style.whiteSpace = "pre-line";
   if(correct){
-    fb.textContent = "🎉 答對了！" + word.w + " = " + word.zh;
+    fb.textContent = "🎉 答對了！" + word.w + " = " + word.zh + clozeNote;
     fb.className = "feedback ok";
   } else {
-    fb.textContent = "❌ 答錯了，正確答案是：" + word.w + " = " + word.zh;
+    fb.textContent = "❌ 答錯了，正確答案是：" + word.w + " = " + word.zh +
+      "（已加入錯題本 📕）" + clozeNote;
     fb.className = "feedback no";
   }
-  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
+  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音；
+     例句挖空：答完播放完整例句 */
   if(quizCurrent.qtype === "zh2en") speak(speakTextOf(word));
+  else if(quizCurrent.qtype === "cloze" && word.ex) speak(word.ex);
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(quizAutoTimer);
   quizAutoTimer = setTimeout(()=>{
     if(activeTab === "quiz" && quizMode === "free") newQuiz();
-  }, correct ? 800 : 1800);
+  }, quizCurrent.qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
 }
 let quizAutoTimer = null;
 $("speakQuizBtn").addEventListener("click", ()=>{ if(quizCurrent) speak(speakTextOf(quizCurrent.word)); });
@@ -947,14 +1138,14 @@ function setQuizMode(mode){
   $("modeOrchardBtn").classList.toggle("active", mode === "orchard");
   $("modeFreeBtn").classList.toggle("active", mode === "free");
   $("freeQuizArea").style.display = mode === "free" ? "" : "none";
-  $("orchardHome").style.display = (mode === "orchard" && !session) ? "" : "none";
-  $("sessionArea").style.display = (mode === "orchard" && session) ? "" : "none";
+  $("orchardHome").style.display = (mode === "orchard" && !session && !wrongSession) ? "" : "none";
+  $("sessionArea").style.display = (mode === "orchard" && (session || wrongSession)) ? "" : "none";
   if(mode === "free" && !quizCurrent) newQuiz();
   else if(mode === "free" && quizCurrent && !quizAnswered){
     if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
     else if(settings.autoSpeak) speak(speakTextOf(quizCurrent.word));
   }
-  if(mode === "orchard" && !session) renderOrchard();
+  if(mode === "orchard" && !session && !wrongSession) renderOrchard();
 }
 $("modeOrchardBtn").addEventListener("click", ()=>setQuizMode("orchard"));
 $("modeFreeBtn").addEventListener("click", ()=>setQuizMode("free"));
@@ -981,6 +1172,7 @@ function renderOrchard(){
     " 塊・生長中 " + growingInLevel + " 塊・今天待澆水 " + due + " 塊";
   $("waterTodayBtn").disabled = due === 0;
   $("waterTodayBtn").textContent = due ? "💧 澆今天到期的地塊（" + due + " 塊）" : "💧 今天沒有到期的地塊";
+  updateTodayTaskUI();
   const grid = $("plotGrid"); grid.innerHTML = "";
   if(!plots.length){
     grid.innerHTML = '<p style="color:var(--muted);grid-column:1/-1;text-align:center">這個程度還沒有單字，先到「新增／分享」加入自訂單字吧。</p>';
@@ -1028,7 +1220,7 @@ function renderPlotDetail(plot){
         mastered.delete(keyOf(w.w));
         toast("↩「" + w.w + "」已恢復成未熟悉");
       } else {
-        mastered.add(keyOf(w.w));
+        markMastered(w);
         toast("✅「" + w.w + "」我已經很熟了，測驗前先排除");
       }
       persist(); updateStats(); rebuildDeck(); renderOrchard();
@@ -1051,7 +1243,7 @@ function renderPlotDetail(plot){
     const markBtn = document.createElement("button"); markBtn.className = "btn";
     markBtn.textContent = "✅ 我已經很熟了（全部標記已熟悉）";
     markBtn.addEventListener("click", ()=>{
-      plot.words.forEach(w=>mastered.add(keyOf(w.w)));
+      plot.words.forEach(w=>markMastered(w));
       persist(); updateStats(); rebuildDeck(); renderOrchard();
       toast("✅ 第 " + (plot.index+1) + " 塊地的單字已全部標記熟記");
     });
@@ -1074,13 +1266,230 @@ $("waterTodayBtn").addEventListener("click", ()=>{
   startSession(plot);
 });
 
+/* ----- 今日任務一鍵開始：到期澆水（無縫）→ 播種一塊新地 ----- */
+const ORCHARD_LEVELS = ["A1","A2","B1","B2","C1","片語初級","片語中級","片語高級","字根","自訂"];
+function nextSowPlot(prefLevel){
+  const order = [prefLevel, ...ORCHARD_LEVELS.filter(l=>l !== prefLevel)];
+  for(const lv of order){
+    const plot = plotsForLevel(lv).find(pl=>{
+      const i = plotInfo(pl); return i.stage === 0 && !i.allMastered;
+    });
+    if(plot) return plot;
+  }
+  return null;
+}
+function updateTodayTaskUI(){
+  const sel = $("todayLevel");
+  if(!sel) return;
+  if(settings.todayLevel && ORCHARD_LEVELS.includes(settings.todayLevel) &&
+     document.activeElement !== sel) sel.value = settings.todayLevel;
+  const due = duePlots().length;
+  const sow = nextSowPlot(sel.value);
+  const parts = [];
+  if(due) parts.push("澆今天到期的 " + due + " 塊地");
+  if(sow) parts.push("播種 " + sow.level + " 果園第 " + (sow.index+1) + " 塊新地");
+  $("todayTaskNote").textContent = parts.length ?
+    "今日任務：" + parts.join(" → ") + "，中間不跳詢問畫面" :
+    "今天沒有到期地塊，全部地也都播種完了 🎉 可以去自由測驗或錯題本複習";
+  $("todayTaskBtn").disabled = !parts.length;
+  $("wrongBookBtn").textContent = "📕 錯題本（" + wrongEntries().length + "）";
+}
+$("todayLevel").addEventListener("change", e=>{
+  settings.todayLevel = e.target.value; persist(); updateTodayTaskUI();
+});
+$("todayTaskBtn").addEventListener("click", ()=>{
+  const due = duePlots();
+  const sow = nextSowPlot($("todayLevel").value);
+  if(!due.length && !sow){ toast("今天的任務都完成了 🎉"); return; }
+  settings.todayLevel = $("todayLevel").value; persist();
+  if(due.length){
+    const plot = due[0];
+    $("orchardLevel").value = plot.level;
+    selectedPlotId = plot.id;
+    renderOrchard();
+    $("orchardNo").value = Math.floor(plot.index/100);
+    renderOrchard();
+    startSession(plot, {total:due.length, done:0, firstTotal:0, firstCorrect:0, afterSow:sow});
+  } else {
+    $("orchardLevel").value = sow.level;
+    selectedPlotId = sow.id;
+    renderOrchard();
+    $("orchardNo").value = Math.floor(sow.index/100);
+    renderOrchard();
+    startSession(sow);
+  }
+});
+
+/* ----- 錯題本 ----- */
+let wrongSession = null;
+function renderWrongBook(){
+  const area = $("wrongBookArea");
+  const entries = wrongEntries();
+  $("wrongBookBtn").textContent = "📕 錯題本（" + entries.length + "）";
+  area.innerHTML = "";
+  const card = document.createElement("div"); card.className = "plot-detail";
+  const h = document.createElement("h3"); h.textContent = "📕 錯題本（" + entries.length + " 個）";
+  const note = document.createElement("div"); note.className = "meta";
+  note.textContent = entries.length ?
+    "測驗答錯的單字會自動收進來。錯題複習答對一次，就從錯題本移除；標記已熟記也會移出。" :
+    "目前沒有錯題，太棒了 🎉 測驗答錯的單字會自動收進這裡。";
+  card.append(h, note);
+  if(entries.length){
+    const list = document.createElement("div"); list.className = "word-list";
+    for(const e of entries.slice(0, 100)){
+      const row = document.createElement("div"); row.className = "word-row";
+      const name = document.createElement("span"); name.className = "w"; name.textContent = e.word.w;
+      const zh = document.createElement("span"); zh.className = "z";
+      zh.textContent = (e.word.zh || "") + "・錯 " + e.count + " 次" +
+        (e.last ? "・最近 " + fmtDate(e.last) : "");
+      const sp = document.createElement("button"); sp.className = "speaker small"; sp.innerHTML = speakerSVG;
+      sp.setAttribute("aria-label", "播放 " + e.word.w + " 發音");
+      sp.addEventListener("click", ()=>speak(speakTextOf(e.word)));
+      row.append(name, zh, sp);
+      list.appendChild(row);
+    }
+    card.appendChild(list);
+    if(entries.length > 100){
+      const more = document.createElement("div"); more.className = "list-note";
+      more.textContent = "共 " + entries.length + " 個，先顯示錯最多次的前 100 個。";
+      card.appendChild(more);
+    }
+    const row2 = document.createElement("div"); row2.className = "btn-row";
+    const startBtn = document.createElement("button"); startBtn.className = "btn primary";
+    startBtn.id = "wrongReviewBtn";
+    startBtn.textContent = "▶ 開始錯題複習（" + entries.length + " 個）";
+    startBtn.addEventListener("click", startWrongReview);
+    row2.appendChild(startBtn);
+    card.appendChild(row2);
+  }
+  area.appendChild(card);
+}
+$("wrongBookBtn").addEventListener("click", ()=>{
+  const area = $("wrongBookArea");
+  const show = area.style.display === "none";
+  area.style.display = show ? "" : "none";
+  if(show) renderWrongBook();
+});
+function startWrongReview(){
+  const entries = wrongEntries();
+  if(!entries.length){ toast("錯題本是空的 🎉"); return; }
+  const typeCycle = ["en2zh", "zh2en", "cloze"];
+  wrongSession = {queue:entries.map(e=>e.word), idx:0, total:entries.length,
+    removed:0, typeIdx:0, typeCycle, answered:false};
+  $("orchardHome").style.display = "none";
+  $("sessionArea").style.display = "";
+  $("sessionQuitBtn").textContent = "⬅ 先離開（已移除的錯題會保存）";
+  renderWrongStep();
+  window.scrollTo({top:0, behavior:"smooth"});
+}
+function renderWrongStep(){
+  const ws = wrongSession;
+  if(!ws) return;
+  if(ws.idx >= ws.queue.length){ finishWrongReview(); return; }
+  const w = ws.queue[ws.idx];
+  let qtype = ws.typeCycle[ws.typeIdx++ % ws.typeCycle.length];
+  let cloze = qtype === "cloze" ? clozeText(w) : null;
+  if(qtype === "cloze" && !cloze) qtype = "en2zh";
+  ws.current = {word:w, qtype, cloze};
+  ws.answered = false;
+  $("sessionPhase").textContent = "📕 錯題複習（" + (ws.idx+1) + " / " + ws.queue.length +
+    "）・答對一次就移出錯題本";
+  $("sessionBar").style.width = Math.round(ws.idx/ws.queue.length*100) + "%";
+  const fb = $("sessionFeedback"); fb.textContent = ""; fb.className = "feedback";
+  const body = $("sessionBody"); body.innerHTML = ""; body.dataset.qtype = qtype;
+  $("sessionActions").innerHTML = "";
+  const instruction = document.createElement("p");
+  instruction.style.cssText = "color:var(--muted);margin:14px 0 0";
+  if(qtype === "en2zh"){
+    const wordEl = document.createElement("div"); wordEl.className = "word"; wordEl.textContent = w.w;
+    const sp = document.createElement("button"); sp.className = "speaker"; sp.innerHTML = speakerSVG;
+    sp.setAttribute("aria-label", "播放 " + w.w + " 發音");
+    sp.addEventListener("click", ()=>speak(speakTextOf(w)));
+    instruction.textContent = "看英文，選出正確的中文意思（鍵盤 1–4 也可作答）";
+    body.append(wordEl, sp, instruction);
+  } else if(qtype === "cloze"){
+    const sent = document.createElement("div"); sent.className = "prompt-zh";
+    sent.style.fontSize = "26px"; sent.textContent = cloze.text;
+    instruction.textContent = "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）";
+    body.append(sent, instruction);
+  } else {
+    const zh = document.createElement("div"); zh.className = "prompt-zh"; zh.textContent = w.zh;
+    instruction.textContent = "看中文，選出正確的英文單字（鍵盤 1–4 也可作答）";
+    body.append(zh, instruction);
+  }
+  const options = shuffle([w].concat(pickDistractors(w, qtype, w.level, 3)));
+  ws.currentOptions = options;
+  const grid = document.createElement("div"); grid.className = "options"; grid.id = "sessionOptions";
+  options.forEach((opt, i)=>{
+    const b = document.createElement("button");
+    b.className = "option";
+    b.textContent = (i+1) + ". " + (qtype === "en2zh" ? opt.zh : opt.w);
+    b.addEventListener("click", ()=>answerWrong(b, opt, options));
+    grid.appendChild(b);
+  });
+  body.appendChild(grid);
+  if(qtype === "en2zh") speak(speakTextOf(w));
+}
+function answerWrong(btn, opt, options){
+  const ws = wrongSession;
+  if(!ws || ws.answered) return;
+  ws.answered = true;
+  const {word:w, qtype} = ws.current;
+  const correct = keyOf(opt.w) === keyOf(w.w);
+  stats.quizTotal++; if(correct) stats.quizCorrect++;
+  markStudyDay();
+  if(correct){ removeWrong(w); ws.removed++; }
+  else { recordWrong(w); ws.queue.push(w); }
+  persist(); renderQuizScore(); updateStats();
+  document.querySelectorAll("#sessionOptions .option").forEach((b,i)=>{
+    b.disabled = true;
+    if(keyOf(options[i].w) === keyOf(w.w)) b.classList.add("correct");
+    else if(b === btn) b.classList.add("wrong");
+  });
+  const fb = $("sessionFeedback"); fb.style.whiteSpace = "pre-line";
+  const clozeNote = qtype === "cloze" && w.ex ?
+    "\n" + w.ex + (w.exZh ? "（" + w.exZh + "）" : "") : "";
+  fb.textContent = correct ?
+    "🎉 答對了！" + w.w + " = " + w.zh + "（已從錯題本移除 ✅）" + clozeNote :
+    "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + "（等一下會再考一次）" + clozeNote;
+  fb.className = "feedback " + (correct ? "ok" : "no");
+  if(qtype === "zh2en") speak(speakTextOf(w));
+  else if(qtype === "cloze" && w.ex) speak(w.ex);
+  clearTimeout(sessionAutoTimer);
+  const thisWs = ws;
+  sessionAutoTimer = setTimeout(()=>{
+    if(wrongSession === thisWs){ ws.idx++; renderWrongStep(); }
+  }, qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
+}
+function finishWrongReview(){
+  const ws = wrongSession;
+  markStudyDay(); persist(); updateStats();
+  $("sessionPhase").textContent = "📕 錯題複習完成";
+  $("sessionBar").style.width = "100%";
+  $("sessionFeedback").textContent = "";
+  const body = $("sessionBody"); body.innerHTML = ""; body.dataset.qtype = "done";
+  const h = document.createElement("div"); h.className = "prompt-zh";
+  h.textContent = "🎉 錯題複習完成！";
+  const p = document.createElement("p"); p.style.color = "var(--muted)";
+  p.textContent = "這次移除了 " + ws.removed + " 個錯題，錯題本還剩 " +
+    wrongEntries().length + " 個。";
+  body.append(h, p);
+  const actions = $("sessionActions"); actions.innerHTML = "";
+  const homeBtn = document.createElement("button"); homeBtn.className = "btn primary";
+  homeBtn.textContent = "🌳 回果園";
+  homeBtn.addEventListener("click", quitSession);
+  actions.appendChild(homeBtn);
+  $("sessionQuitBtn").textContent = "🌳 回果園";
+}
+
 /* ----- 播種／澆水 session：先認識 2 個字 → 馬上小測驗 → 滾動加入新字 → 總複習 ----- */
-const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen"];
-function startSession(plot){
+const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen", "cloze"];
+function startSession(plot, chain){
   const info = plotInfo(plot);
   const words = plot.words.filter(w=>!mastered.has(keyOf(w.w)));
   if(!words.length){ toast("這塊地的單字都已熟記了 🎉"); return; }
   const mode = info.stage === 0 ? "sow" : info.due ? "water" : "practice";
+  if(mode === "sow"){ settings.todayLevel = plot.level; persist(); }
   const typeCycle = shuffle(Q_TYPES);
   let typeIdx = 0;
   const nextType = ()=>typeCycle[(typeIdx++) % typeCycle.length];
@@ -1106,12 +1515,18 @@ function startSession(plot){
     for(const w of shuffle(words)) steps.push({kind:"quiz", word:w, qtype:nextType(),
       phase: mode === "water" ? "💧 澆水複習測驗" : "🌿 提前練習測驗", firstAttempt:true});
   }
-  session = {plot, mode, words, steps, idx:0, firstTotal:0, firstCorrect:0, finished:false};
+  /* 今日到期澆水串成一條鏈：一塊答完直接接下一塊題目，中間不出現任何地塊切換畫面 */
+  if(mode === "water" && !chain)
+    chain = {total:Math.max(1, duePlots().length), done:0, firstTotal:0, firstCorrect:0};
+  session = {plot, mode, words, steps, idx:0, firstTotal:0, firstCorrect:0, finished:false,
+    chain: mode === "water" ? chain : null};
   $("orchardHome").style.display = "none";
   $("sessionArea").style.display = "";
-  $("sessionQuitBtn").textContent = "⬅ 先離開（這次進度不保存）";
+  $("sessionQuitBtn").textContent = mode === "water"
+    ? "⬅ 先離開（已澆好的地會保存，這塊下次再澆）"
+    : "⬅ 先離開（這次進度不保存）";
   renderStep();
-  window.scrollTo({top:0, behavior:"smooth"});
+  if(!(chain && chain.done > 0)) window.scrollTo({top:0, behavior:"smooth"});
 }
 function sessionNext(){
   session.idx++;
@@ -1125,9 +1540,16 @@ function renderStep(){
   if(session.idx >= session.steps.length){ finishSession(); return; }
   const step = session.steps[session.idx];
   const w = step.word;
-  $("sessionPhase").textContent = session.plot.level + " 果園・第 " + (session.plot.index+1) + " 塊地　" +
-    step.phase + "（" + (session.idx+1) + " / " + session.steps.length + "）";
-  $("sessionBar").style.width = Math.round(session.idx/session.steps.length*100) + "%";
+  if(session.mode === "water" && session.chain){
+    const remain = Math.max(1, session.chain.total - session.chain.done);
+    $("sessionPhase").textContent = step.phase + "・今天還剩 " + remain + " 塊地要澆";
+    $("sessionBar").style.width = Math.round(
+      (session.chain.done + session.idx/session.steps.length) / session.chain.total * 100) + "%";
+  } else {
+    $("sessionPhase").textContent = session.plot.level + " 果園・第 " + (session.plot.index+1) + " 塊地　" +
+      step.phase + "（" + (session.idx+1) + " / " + session.steps.length + "）";
+    $("sessionBar").style.width = Math.round(session.idx/session.steps.length*100) + "%";
+  }
   const fb = $("sessionFeedback"); fb.textContent = ""; fb.className = "feedback";
   const body = $("sessionBody"); body.innerHTML = "";
   body.dataset.qtype = step.kind === "quiz" ? step.qtype : "intro";
@@ -1198,6 +1620,11 @@ function renderStep(){
     return;
   }
   /* quiz step */
+  if(step.qtype === "cloze"){
+    step.cloze = clozeText(w);
+    if(!step.cloze) step.qtype = "en2zh";   /* 無例句/找不到變形：改出其他題型，不出現挖空失敗的題目 */
+    body.dataset.qtype = step.qtype;
+  }
   const instruction = document.createElement("p");
   instruction.style.cssText = "color:var(--muted);margin:14px 0 0";
   if(step.qtype === "en2zh"){
@@ -1217,6 +1644,11 @@ function renderStep(){
         "（" + step.familyOf.zh + "）是同一家人";
       body.appendChild(fhint);
     }
+  } else if(step.qtype === "cloze"){
+    const sent = document.createElement("div"); sent.className = "prompt-zh";
+    sent.style.fontSize = "26px"; sent.textContent = step.cloze.text;
+    instruction.textContent = "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）";
+    body.append(sent, instruction);
   } else if(step.qtype === "zh2en"){
     const zh = document.createElement("div"); zh.className = "prompt-zh"; zh.textContent = w.zh;
     const pos = document.createElement("div"); pos.className = "phonetic"; pos.textContent = w.pos || "";
@@ -1271,7 +1703,8 @@ function answerStep(btn, opt, options){
     session.firstTotal++;
     if(correct) session.firstCorrect++;
     stats.quizTotal++; if(correct) stats.quizCorrect++;
-    persist(); renderQuizScore();
+    if(!correct) recordWrong(step.familyOf || w);
+    persist(); renderQuizScore(); updateStats();
   }
   document.querySelectorAll("#sessionOptions .option").forEach((b,i)=>{
     b.disabled = true;
@@ -1280,27 +1713,33 @@ function answerStep(btn, opt, options){
   });
   const fb = $("sessionFeedback");
   const famNote = step.familyOf && w.exZh ? "（" + w.exZh + "）" : "";
+  const clozeNote = step.qtype === "cloze" && w.ex ?
+    "\n" + w.ex + (w.exZh ? "（" + w.exZh + "）" : "") : "";
+  fb.style.whiteSpace = "pre-line";
   if(correct){
-    fb.textContent = "🎉 答對了！" + w.w + " = " + w.zh + famNote;
+    fb.textContent = "🎉 答對了！" + w.w + " = " + w.zh + famNote + clozeNote;
     fb.className = "feedback ok";
   } else {
-    fb.textContent = "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + famNote + "（等一下會再考一次）";
+    fb.textContent = "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + famNote +
+      "（等一下會再考一次，已加入錯題本 📕）" + clozeNote;
     fb.className = "feedback no";
     session.steps.push({kind:"quiz", word:w, qtype:step.qtype, phase:"🔁 錯題重考", firstAttempt:false});
   }
   /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
   if(step.qtype === "zh2en") speak(speakTextOf(w));
+  else if(step.qtype === "cloze" && w.ex) speak(w.ex);
   $("sessionActions").innerHTML = "";
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(sessionAutoTimer);
   const thisSession = session;
   sessionAutoTimer = setTimeout(()=>{
     if(session === thisSession && !session.finished) sessionNext();
-  }, correct ? 800 : 1800);
+  }, step.qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
 }
 let sessionAutoTimer = null;
 function finishSession(){
   const plot = session.plot, mode = session.mode;
+  markStudyDay(); persist(); updateStats();
   const acc = session.firstTotal ? Math.round(session.firstCorrect/session.firstTotal*100) : 100;
   let title, detail;
   if(mode === "practice"){
@@ -1312,8 +1751,42 @@ function finishSession(){
     const due = stage >= 7 ? null : addDaysStr(todayStr(), WATER_INTERVALS[stage-1]);
     plotProgress[plot.id] = {stage, due, words:plot.words.map(w=>keyOf(w.w)),
       sessions:(prev.sessions||0)+1, lastAccuracy:acc, updatedAt:todayStr()};
-    persist();
-    if(stage >= 7){
+    persist();   /* 每塊完成當下就寫入排程，中途離開不遺失已完成地塊 */
+    /* 今日到期澆水無縫連續：還有到期地塊就直接接下一塊題目，
+       不顯示完成畫面、過場提示或休息詢問，就像同一輪測驗一直考下去 */
+    if(mode === "water"){
+      const chain = session.chain ||
+        {total:1, done:0, firstTotal:0, firstCorrect:0};
+      chain.done++;
+      chain.firstTotal += session.firstTotal;
+      chain.firstCorrect += session.firstCorrect;
+      const nextDue = duePlots()[0] || null;
+      if(!nextDue && chain.afterSow){
+        /* 今日任務：澆水全部完成後無縫接著播種一塊新地，不跳詢問畫面 */
+        const sowPlot = chain.afterSow;
+        chain.afterSow = null;
+        if(plotInfo(sowPlot).stage === 0 && !plotInfo(sowPlot).allMastered){
+          $("orchardLevel").value = sowPlot.level;
+          selectedPlotId = sowPlot.id;
+          session = null;
+          startSession(sowPlot);
+          return;
+        }
+      }
+      if(nextDue){
+        $("orchardLevel").value = nextDue.level;
+        selectedPlotId = nextDue.id;
+        startSession(nextDue, chain);
+        return;
+      }
+      const totalAcc = chain.firstTotal ?
+        Math.round(chain.firstCorrect/chain.firstTotal*100) : 100;
+      title = "🎉 今天到期的地塊全部澆完了！";
+      detail = "共澆了 " + chain.done + " 塊地，首次作答正確率 " + totalAcc + "%。辛苦了 💧";
+    }
+    if(mode === "water"){
+      /* title/detail 已在上方無縫連續邏輯設定（全部澆完） */
+    } else if(stage >= 7){
       title = "🌲 地塊完成，收穫字彙果 🍎！";
       detail = "首次作答正確率 " + acc + "%。這 10 個單字已走完 30 天記憶曲線，進入長期記憶！目前共有字彙果 x " + fruitCount() + "。";
     } else if(mode === "sow"){
@@ -1325,7 +1798,8 @@ function finishSession(){
     }
   }
   session.finished = true;
-  $("sessionPhase").textContent = plot.level + " 果園・第 " + (plot.index+1) + " 塊地";
+  $("sessionPhase").textContent = mode === "water" ? "💧 今日澆水完成" :
+    plot.level + " 果園・第 " + (plot.index+1) + " 塊地";
   $("sessionBar").style.width = "100%";
   $("sessionFeedback").textContent = "";
   const body = $("sessionBody"); body.innerHTML = "";
@@ -1334,37 +1808,6 @@ function finishSession(){
   const p = document.createElement("p"); p.style.color = "var(--muted)"; p.textContent = detail;
   body.append(h, p);
   const actions = $("sessionActions"); actions.innerHTML = "";
-  const nextDue = duePlots()[0] || null;
-  /* 今日到期澆水：完成一塊後直接自動開始下一塊到期的，不再詢問 */
-  if(mode === "water" && nextDue){
-    const p2 = document.createElement("p"); p2.style.color = "var(--muted)";
-    p2.textContent = "💧 這塊澆好了，馬上接著澆下一塊到期的地（" + nextDue.level +
-      " 果園・第 " + (nextDue.index+1) + " 塊），不用再按任何按鈕。想休息可按下方「先離開」。";
-    body.appendChild(p2);
-    $("sessionQuitBtn").textContent = "⬅ 先離開（下一塊還沒開始，不影響排程）";
-    const thisSession = session;
-    clearTimeout(sessionAutoTimer);
-    sessionAutoTimer = setTimeout(()=>{
-      if(session !== thisSession) return;
-      $("orchardLevel").value = nextDue.level;
-      selectedPlotId = nextDue.id;
-      session = null;
-      renderOrchard();
-      $("orchardNo").value = Math.floor(nextDue.index/100);
-      renderOrchard();
-      startSession(nextDue);
-    }, 1400);
-    const homeBtn2 = document.createElement("button"); homeBtn2.className = "btn";
-    homeBtn2.textContent = "🌳 先回果園休息";
-    homeBtn2.addEventListener("click", quitSession);
-    actions.appendChild(homeBtn2);
-    return;
-  }
-  if(mode === "water" && !nextDue){
-    const p3 = document.createElement("p"); p3.style.color = "var(--muted)";
-    p3.textContent = "🎉 今天到期的地塊全部澆完了！";
-    body.appendChild(p3);
-  }
   const nextPlot = mode === "water" ? null : (duePlots()[0] ||
     plotsForLevel(plot.level).find(p=>plotInfo(p).stage === 0 && !plotInfo(p).allMastered));
   if(nextPlot){
@@ -1391,6 +1834,7 @@ function finishSession(){
 function quitSession(){
   clearTimeout(sessionAutoTimer);
   session = null;
+  wrongSession = null;
   $("sessionArea").style.display = "none";
   $("orchardHome").style.display = "";
   renderOrchard();
@@ -1605,6 +2049,7 @@ $("restoreFile").addEventListener("change", e=>{
       mastered = new Set(data.mastered.map(keyOf));
       customWords = (Array.isArray(data.custom) ? data.custom : []).map(normalizeWord).filter(Boolean);
       if(data.stats) stats = Object.assign({quizCorrect:0, quizTotal:0, practiced:0}, data.stats);
+      ensureStatsFields();
       if(data.plots && typeof data.plots === "object") plotProgress = data.plots;
       if(data.settings) settings = Object.assign({autoSpeak:true}, data.settings);
       $("autoSpeakToggle").checked = !!settings.autoSpeak;
@@ -1626,7 +2071,7 @@ document.addEventListener("keydown", e=>{
     else if(e.key === "ArrowRight") moveCard(1);
     else if(e.key === "ArrowLeft") moveCard(-1);
   } else if(activeTab === "quiz" && ["1","2","3","4"].includes(e.key)){
-    const btns = document.querySelectorAll(session ? "#sessionOptions .option" : "#quizOptions .option");
+    const btns = document.querySelectorAll((session || wrongSession) ? "#sessionOptions .option" : "#quizOptions .option");
     const b = btns[Number(e.key)-1];
     if(b && !b.disabled) b.click();
   }
