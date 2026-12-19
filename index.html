@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="app-version" content="2026.12.19-4">
+<meta name="app-version" content="2026.12.19-6">
 <title>個人單字庫｜單字卡・測驗・已熟記排除</title>
 <style>
   :root{
@@ -298,6 +298,7 @@
     <div class="mode-switch">
       <button id="modeOrchardBtn" class="active">🌳 果園模式（播種・澆水）</button>
       <button id="modeFreeBtn">✏️ 自由測驗</button>
+      <button id="modeClozeBtn">📝 例句填空測驗</button>
     </div>
 
     <!-- 果園首頁 -->
@@ -401,6 +402,62 @@
         <div class="big-emoji">🏆</div>
         <h2 id="quizEmptyTitle">沒有待學習的單字可以出題了！</h2>
         <p id="quizEmptyText">全部單字都已標記熟記。可以到回收桶恢復一些單字回來複習，或新增自己的單字。</p>
+      </div>
+    </div>
+
+    <!-- 例句填空測驗（獨立選擇才進入；答完手動按下一題） -->
+    <div id="clozeQuizArea" style="display:none">
+      <div class="controls">
+        <label>程度
+          <select id="clozeLevelFilter">
+            <option value="">全部程度</option>
+            <option value="A1">A1 入門</option>
+            <option value="A2">A2 基礎</option>
+            <option value="B1">B1 中級</option>
+            <option value="B2">B2 中高級</option>
+            <option value="C1">C1 高級</option>
+            <option value="片語初級">片語初級</option>
+            <option value="片語中級">片語中級</option>
+            <option value="片語高級">片語高級</option>
+            <option value="自訂">自訂新增</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="clozeReviewToggle"> 🔁 複習已學過單字（包含已熟記，可重複複習）</label>
+      </div>
+      <p style="text-align:center;color:var(--muted);margin:0 0 4px;font-size:15px">
+        例句填空是獨立測驗，不會出現在果園與自由測驗裡。答完會停留在這一題，聽完發音再自己按「下一題」。
+      </p>
+      <div class="quiz-score" id="clozeScore"></div>
+      <div id="clozeArea">
+        <div class="quiz-card">
+          <div class="badges"><span class="badge" id="clozeLevel"></span><span class="badge pos" id="clozePos"></span></div>
+          <div class="word" id="clozeSentence" style="font-size:26px"></div>
+          <p style="color:var(--muted);margin:16px 0 0">例句填空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）</p>
+          <div class="options" id="clozeOptions"></div>
+          <div class="feedback" id="clozeFeedback"></div>
+          <div class="quiz-actions" id="clozeActions" style="display:none">
+            <button class="btn" id="clozeReplayBtn">🔊 再聽一次例句</button>
+            <button class="btn" id="clozeWordSpeakBtn">🔊 單字發音</button>
+            <button class="btn primary" id="clozeNextBtn">下一題 ➡</button>
+          </div>
+        </div>
+      </div>
+      <div style="text-align:center;margin-top:14px">
+        <button class="btn" id="clozeQuitRunBtn" style="display:none">⬅ 先離開這幾題，回果園</button>
+      </div>
+      <div id="clozeDone" class="empty" style="display:none">
+        <div class="big-emoji">🎉</div>
+        <h2 id="clozeDoneTitle">例句填空完成！</h2>
+        <p id="clozeDoneText"></p>
+        <div class="quiz-actions">
+          <button class="btn" id="clozeContinueBtn">📝 繼續練例句填空</button>
+          <button class="btn primary" id="clozeDoneHomeBtn">🌳 回果園</button>
+        </div>
+      </div>
+      <div id="clozeEmpty" class="empty" style="display:none">
+        <div class="big-emoji">🏆</div>
+        <h2 id="clozeEmptyTitle">這個範圍沒有可以出例句填空的單字</h2>
+        <p id="clozeEmptyText">可以切換到其他程度，或調整「🔁 複習已學過單字」開關再試試。</p>
       </div>
     </div>
   </section>
@@ -834,6 +891,7 @@ document.querySelectorAll("nav.tabs button").forEach(btn=>{
     document.querySelectorAll("section.panel").forEach(s=>s.classList.toggle("active", s.id === "tab-"+activeTab));
     if(activeTab === "bin") renderBin();
     if(activeTab === "share") renderCustomList();
+    if(activeTab === "quiz" && quizMode === "cloze" && !clozeCurrent) newClozeQuiz();
     if(activeTab === "quiz" && quizMode === "free" && !quizCurrent) newQuiz();
     else if(activeTab === "quiz" && quizMode === "free" && quizCurrent && !quizAnswered){
       if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
@@ -1000,24 +1058,20 @@ function newQuiz(){
   if(!candidates.length) candidates = pool;
   const word = candidates[Math.floor(Math.random()*candidates.length)];
   lastQuizKey = keyOf(word.w);
-  /* 題型輪替：看英文選中文 → 看中文選發音 → 看英文選中文 → 例句挖空（無例句/找不到變形就改出看英文選中文） */
-  let qtype = ["en2zh", "zh2listen", "en2zh", "cloze"][quizTypeIdx++ % 4];
-  const cloze = qtype === "cloze" ? clozeText(word) : null;
-  if(qtype === "cloze" && !cloze) qtype = "en2zh";
+  /* 題型輪替：看英文選中文 → 看中文選發音（例句填空改為獨立測驗，不出現在這裡） */
+  let qtype = ["en2zh", "zh2listen"][quizTypeIdx++ % 2];
+  const cloze = null;
   const options = shuffle([word].concat(pickDistractors(word, qtype, word.level, qtype === "zh2listen" ? 2 : 3)));
   quizCurrent = {word, options, qtype, cloze};
   $("freeQuizArea").dataset.qtype = qtype;
-  $("quizWord").textContent = qtype === "zh2listen" ? word.zh :
-    qtype === "cloze" ? cloze.text : word.w;
-  $("quizWord").style.fontSize = qtype === "cloze" ? "26px" : "";
-  $("quizPhonetic").textContent = (qtype === "zh2listen" || qtype === "cloze") ? "" : (word.p || "");
-  $("speakQuizBtn").style.display = (qtype === "zh2listen" || qtype === "cloze") ? "none" : "";
+  $("quizWord").textContent = qtype === "zh2listen" ? word.zh : word.w;
+  $("quizWord").style.fontSize = "";
+  $("quizPhonetic").textContent = qtype === "zh2listen" ? "" : (word.p || "");
+  $("speakQuizBtn").style.display = qtype === "zh2listen" ? "none" : "";
   $("quizPos").textContent = word.pos || "—";
   $("quizLevel").textContent = word.level || "自訂";
   $("quizPromptText").textContent = qtype === "zh2listen"
     ? "題目是上面的中文意思：3 個發音選項會自動依序播放（亮起來的就是正在播放的），也可點喇叭重聽個別選項，選出符合題目意思的那個發音"
-    : qtype === "cloze"
-    ? "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）"
     : "這個單字的中文意思是？（鍵盤 1–4 也可作答）";
   $("quizFeedback").textContent = "";
   $("quizFeedback").className = "feedback";
@@ -1025,8 +1079,7 @@ function newQuiz(){
   options.forEach((opt, i)=>{
     const b = document.createElement("button");
     b.className = "option";
-    b.textContent = (i+1) + ". " + (qtype === "zh2listen" ? "選這個發音" :
-      qtype === "cloze" ? opt.w : opt.zh);
+    b.textContent = (i+1) + ". " + (qtype === "zh2listen" ? "選這個發音" : opt.zh);
     b.addEventListener("click", ()=>answerQuiz(b, opt));
     if(qtype === "zh2listen"){
       const row = document.createElement("div"); row.className = "option-row";
@@ -1042,7 +1095,7 @@ function newQuiz(){
   /* 圖卡一出現就自動播放發音（跟單字卡一樣）；
      看中文選發音題則自動依序播放 3 個選項的發音 */
   if(qtype === "zh2listen") playPronunciationOptions(options, "#quizOptions");
-  else if(qtype !== "cloze") speak(speakTextOf(word));   /* 英文題目一出現就自動發音，再選中文意思 */
+  else speak(speakTextOf(word));   /* 英文題目一出現就自動發音，再選中文意思 */
 }
 $("reviewLearnedToggle").addEventListener("change", newQuiz);
 $("quizLevelFilter").addEventListener("change", ()=>{ lastQuizKey = null; newQuiz(); });
@@ -1063,29 +1116,216 @@ function answerQuiz(btn, opt){
     else if(b === btn) b.classList.add("wrong");
   });
   const fb = $("quizFeedback");
-  const clozeNote = quizCurrent.qtype === "cloze" && word.ex ?
-    "\n" + word.ex + (word.exZh ? "（" + word.exZh + "）" : "") : "";
   fb.style.whiteSpace = "pre-line";
   if(correct){
-    fb.textContent = "🎉 答對了！" + word.w + " = " + word.zh + clozeNote;
+    fb.textContent = "🎉 答對了！" + word.w + " = " + word.zh;
     fb.className = "feedback ok";
   } else {
     fb.textContent = "❌ 答錯了，正確答案是：" + word.w + " = " + word.zh +
-      "（已加入錯題本 📕）" + clozeNote;
+      "（已加入錯題本 📕）";
     fb.className = "feedback no";
   }
-  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音；
-     例句挖空：答完播放完整例句 */
+  /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
   if(quizCurrent.qtype === "zh2en") speak(speakTextOf(word));
-  else if(quizCurrent.qtype === "cloze" && word.ex) speak(word.ex);
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(quizAutoTimer);
   quizAutoTimer = setTimeout(()=>{
     if(activeTab === "quiz" && quizMode === "free") newQuiz();
-  }, quizCurrent.qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
+  }, correct ? 800 : 1800);
 }
 let quizAutoTimer = null;
 $("speakQuizBtn").addEventListener("click", ()=>{ if(quizCurrent) speak(speakTextOf(quizCurrent.word)); });
+
+
+/* ---------- 例句填空測驗（獨立選擇才進入，不出現在果園/自由測驗） ----------
+   答完停留在該題顯示完整例句並播放發音，可重播，使用者按「下一題」才進下一題。 */
+let clozeCurrent = null, clozeAnswered = false, lastClozeKey = null;
+let clozeRetryQueue = [];   /* 答錯的字排到後面再考一次：{word, dueAt} */
+let clozeAnsweredCount = 0;
+let clozeRun = null;   /* 今日任務後「順便練 5 題」模式：{total, done, correct, seen}，null 為無限模式 */
+const clozeCache = new Map();   /* key -> clozeText 結果（null 表示不能挖空），避免重複比對 */
+function clozeOf(word){
+  const k = keyOf(word.w);
+  if(!clozeCache.has(k)) clozeCache.set(k, clozeText(word));
+  return clozeCache.get(k);
+}
+function clozePool(){
+  const level = $("clozeLevelFilter").value;
+  const inLevel = w => (!level || w.level === level) && w.level !== "字根";
+  const review = $("clozeReviewToggle").checked;
+  let pool;
+  if(review){
+    const learned = learnedWords();
+    if(learned.length){
+      pool = learned.filter(inLevel);
+    } else {
+      /* 完全還沒有學過的單字：比照自由測驗，自動關閉複習開關並提示 */
+      $("clozeReviewToggle").checked = false;
+      toast("還沒有學過的單字，先去果園播種一塊地吧 🌱");
+      pool = pendingWords().filter(inLevel);
+    }
+  } else {
+    pool = pendingWords().filter(inLevel);   /* 已熟記排除 */
+  }
+  return pool.filter(w=>clozeOf(w));   /* 只出能正確挖空的題目 */
+}
+function renderClozeScore(){
+  const level = $("clozeLevelFilter").value;
+  const review = $("clozeReviewToggle").checked;
+  $("clozeScore").innerHTML = "📝 例句填空・程度：<b>" + (level || "全部") + "</b>・" +
+    (review ? "複習模式：從<b>已學過</b>的單字出題，可重複複習"
+            : "題目從<b>尚未熟悉</b>的單字出題") +
+    "・答完停留在該題，聽完發音再按下一題" +
+    (clozeRun ? "・順便練：第 <b>" +
+      Math.min(clozeRun.done + (clozeAnswered ? 0 : 1), clozeRun.total) +
+      " / " + clozeRun.total + "</b> 題" : "");
+  $("clozeQuitRunBtn").style.display = clozeRun ? "" : "none";
+}
+function startClozeRun(n){
+  /* 今日任務完成後順便練幾題：沿用例句填空目前的程度/複習篩選設定 */
+  const pool = clozePool();
+  session = null; wrongSession = null;
+  clozeCurrent = null; clozeAnswered = false;
+  if(!pool.length){
+    clozeRun = null;
+    setQuizMode("cloze");
+    newClozeQuiz();   /* 顯示友善空狀態，不卡住 */
+    return;
+  }
+  clozeRun = {total:Math.min(n || 5, pool.length), done:0, correct:0, seen:new Set()};
+  setQuizMode("cloze");   /* clozeCurrent 為 null，會自動出第一題 */
+  if(!clozeCurrent) newClozeQuiz();
+}
+function finishClozeRun(){
+  const run = clozeRun;
+  clozeRun = null;
+  clozeCurrent = null; clozeAnswered = false;
+  renderClozeScore();
+  $("clozeArea").style.display = "none";
+  $("clozeEmpty").style.display = "none";
+  $("clozeDoneTitle").textContent = "🎉 例句填空 " + run.total + " 題完成！";
+  $("clozeDoneText").textContent = "答對 " + run.correct + " / " + run.total + " 題。" +
+    (run.correct === run.total ? "全部答對，太厲害了！" : "答錯的已加入錯題本 📕，之後可以再複習。");
+  $("clozeDone").style.display = "";
+}
+function clozeNext(){
+  if(!clozeAnswered) return;
+  if(clozeRun && clozeRun.done >= clozeRun.total) finishClozeRun();
+  else newClozeQuiz();
+}
+function newClozeQuiz(){
+  clozeAnswered = false;
+  renderClozeScore();
+  const pool = clozePool();
+  $("clozeDone").style.display = "none";
+  $("clozeArea").style.display = pool.length ? "" : "none";
+  $("clozeEmpty").style.display = pool.length ? "none" : "";
+  clozeCurrent = null; clozeAnswered = false;
+  $("clozeActions").style.display = "none";
+  if(!pool.length){
+    const level = $("clozeLevelFilter").value;
+    const reviewing = $("clozeReviewToggle").checked;
+    $("clozeEmptyTitle").textContent = level ?
+      "「" + level + "」沒有可以出例句填空的單字" :
+      "沒有可以出例句填空的單字了";
+    $("clozeEmptyText").textContent = reviewing ?
+      "這個範圍還沒有已學過、又有例句可以挖空的單字。可以切換程度，或關閉「🔁 複習已學過單字」改考尚未熟記的單字。" :
+      "這個範圍的單字可能都已熟記，或沒有例句可以挖空。可以切換程度，或開啟「🔁 複習已學過單字」複習已學過的單字。";
+    return;
+  }
+  /* 答錯排隊重考：到期（隔了幾題）且仍在目前出題範圍內就先考它 */
+  let word = null;
+  const poolKeys = new Set(pool.map(w=>keyOf(w.w)));
+  clozeRetryQueue = clozeRetryQueue.filter(r=>poolKeys.has(keyOf(r.word.w)));
+  const dueIdx = clozeRetryQueue.findIndex(r=>clozeAnsweredCount >= r.dueAt);
+  if(dueIdx >= 0){
+    word = clozeRetryQueue.splice(dueIdx, 1)[0].word;
+  } else {
+    let candidates = pool.filter(w=>keyOf(w.w) !== lastClozeKey &&
+      !(clozeRun && clozeRun.seen.has(keyOf(w.w))));
+    if(!candidates.length) candidates = pool.filter(w=>keyOf(w.w) !== lastClozeKey);
+    if(!candidates.length) candidates = pool;
+    word = candidates[Math.floor(Math.random()*candidates.length)];
+  }
+  lastClozeKey = keyOf(word.w);
+  if(clozeRun) clozeRun.seen.add(lastClozeKey);
+  $("clozeNextBtn").textContent = "下一題 ➡";
+  const cloze = clozeOf(word);
+  const options = shuffle([word].concat(pickDistractors(word, "cloze", word.level, 3)));
+  clozeCurrent = {word, options, cloze};
+  $("clozeQuizArea").dataset.qtype = "cloze";
+  $("clozeLevel").textContent = word.level || "自訂";
+  $("clozePos").textContent = word.pos || "—";
+  $("clozeSentence").textContent = cloze.text;
+  const fb = $("clozeFeedback"); fb.textContent = ""; fb.className = "feedback";
+  const box = $("clozeOptions"); box.innerHTML = "";
+  options.forEach((opt, i)=>{
+    const b = document.createElement("button");
+    b.className = "option";
+    b.textContent = (i+1) + ". " + opt.w;
+    b.addEventListener("click", ()=>answerCloze(b, opt));
+    box.appendChild(b);
+  });
+}
+function answerCloze(btn, opt){
+  if(clozeAnswered || !clozeCurrent) return;
+  clozeAnswered = true;
+  clozeAnsweredCount++;
+  const word = clozeCurrent.word;
+  const correct = keyOf(opt.w) === keyOf(word.w);
+  stats.quizTotal++; if(correct) stats.quizCorrect++;
+  if(clozeRun){ clozeRun.done++; if(correct) clozeRun.correct++; }
+  if(!correct){
+    recordWrong(word);   /* 答錯記入錯題本，與其他測驗一致 */
+    /* 排到後面再考一次（隔 3 題；範圍太小時下一題就再考） */
+    clozeRetryQueue.push({word, dueAt:clozeAnsweredCount + 3});
+  }
+  markStudyDay();
+  persist(); renderQuizScore(); updateStats();
+  document.querySelectorAll("#clozeOptions .option").forEach((b, i)=>{
+    b.disabled = true;
+    if(keyOf(clozeCurrent.options[i].w) === keyOf(word.w)) b.classList.add("correct");
+    else if(b === btn) b.classList.add("wrong");
+  });
+  const fb = $("clozeFeedback");
+  fb.style.whiteSpace = "pre-line";
+  fb.textContent = (correct ? "🎉 答對了！" : "❌ 答錯了，正確答案是：") +
+    word.w + " = " + word.zh +
+    (correct ? "" : (clozeRun && clozeRun.done >= clozeRun.total ?
+      "（已加入錯題本 📕）" : "（已加入錯題本 📕，等一下會再考一次）")) +
+    "\n" + word.ex + (word.exZh ? "（" + word.exZh + "）" : "");
+  fb.className = "feedback " + (correct ? "ok" : "no");
+  /* 答完自動播放完整例句一次；停留在這一題，不自動跳題，
+     使用者可重播發音複習，按「下一題」才進下一題 */
+  speak(word.ex);
+  $("clozeNextBtn").textContent =
+    (clozeRun && clozeRun.done >= clozeRun.total) ? "看結果 ➡" : "下一題 ➡";
+  $("clozeActions").style.display = "";
+  renderClozeScore();
+}
+$("clozeLevelFilter").addEventListener("change", ()=>{
+  clozeRun = null;   /* 手動改篩選就離開順便練模式，回到無限模式 */
+  lastClozeKey = null; clozeRetryQueue = []; newClozeQuiz();
+});
+$("clozeReviewToggle").addEventListener("change", ()=>{
+  clozeRun = null;
+  lastClozeKey = null; clozeRetryQueue = []; newClozeQuiz();
+});
+$("clozeNextBtn").addEventListener("click", clozeNext);
+$("clozeQuitRunBtn").addEventListener("click", ()=>{
+  clozeRun = null; clozeCurrent = null; clozeAnswered = false;
+  setQuizMode("orchard");
+});
+$("clozeDoneHomeBtn").addEventListener("click", ()=>setQuizMode("orchard"));
+$("clozeContinueBtn").addEventListener("click", ()=>{
+  clozeRun = null; newClozeQuiz();
+});
+$("clozeReplayBtn").addEventListener("click", ()=>{
+  if(clozeCurrent) speak(clozeCurrent.word.ex);
+});
+$("clozeWordSpeakBtn").addEventListener("click", ()=>{
+  if(clozeCurrent) speak(speakTextOf(clozeCurrent.word));
+});
 
 /* ---------- 果園模式：地塊播種・澆水複習（記憶曲線） ---------- */
 /* 每塊地 10 個單字，1 個果園最多 100 塊地。
@@ -1137,9 +1377,12 @@ function setQuizMode(mode){
   quizMode = mode;
   $("modeOrchardBtn").classList.toggle("active", mode === "orchard");
   $("modeFreeBtn").classList.toggle("active", mode === "free");
+  $("modeClozeBtn").classList.toggle("active", mode === "cloze");
   $("freeQuizArea").style.display = mode === "free" ? "" : "none";
+  $("clozeQuizArea").style.display = mode === "cloze" ? "" : "none";
   $("orchardHome").style.display = (mode === "orchard" && !session && !wrongSession) ? "" : "none";
   $("sessionArea").style.display = (mode === "orchard" && (session || wrongSession)) ? "" : "none";
+  if(mode === "cloze" && !clozeCurrent) newClozeQuiz();
   if(mode === "free" && !quizCurrent) newQuiz();
   else if(mode === "free" && quizCurrent && !quizAnswered){
     if(quizCurrent.qtype === "zh2listen") playPronunciationOptions(quizCurrent.options, "#quizOptions");
@@ -1149,6 +1392,7 @@ function setQuizMode(mode){
 }
 $("modeOrchardBtn").addEventListener("click", ()=>setQuizMode("orchard"));
 $("modeFreeBtn").addEventListener("click", ()=>setQuizMode("free"));
+$("modeClozeBtn").addEventListener("click", ()=>setQuizMode("cloze"));
 
 function renderOrchard(){
   const level = $("orchardLevel").value;
@@ -1309,14 +1553,14 @@ $("todayTaskBtn").addEventListener("click", ()=>{
     renderOrchard();
     $("orchardNo").value = Math.floor(plot.index/100);
     renderOrchard();
-    startSession(plot, {total:due.length, done:0, firstTotal:0, firstCorrect:0, afterSow:sow});
+    startSession(plot, {total:due.length, done:0, firstTotal:0, firstCorrect:0, afterSow:sow, todayTask:true});
   } else {
     $("orchardLevel").value = sow.level;
     selectedPlotId = sow.id;
     renderOrchard();
     $("orchardNo").value = Math.floor(sow.index/100);
     renderOrchard();
-    startSession(sow);
+    startSession(sow, {todayTask:true});
   }
 });
 
@@ -1373,7 +1617,7 @@ $("wrongBookBtn").addEventListener("click", ()=>{
 function startWrongReview(){
   const entries = wrongEntries();
   if(!entries.length){ toast("錯題本是空的 🎉"); return; }
-  const typeCycle = ["en2zh", "zh2en", "cloze"];
+  const typeCycle = ["en2zh", "zh2en"]; /* 例句填空改為獨立測驗，錯題複習不出挖空 */
   wrongSession = {queue:entries.map(e=>e.word), idx:0, total:entries.length,
     removed:0, typeIdx:0, typeCycle, answered:false};
   $("orchardHome").style.display = "none";
@@ -1388,9 +1632,7 @@ function renderWrongStep(){
   if(ws.idx >= ws.queue.length){ finishWrongReview(); return; }
   const w = ws.queue[ws.idx];
   let qtype = ws.typeCycle[ws.typeIdx++ % ws.typeCycle.length];
-  let cloze = qtype === "cloze" ? clozeText(w) : null;
-  if(qtype === "cloze" && !cloze) qtype = "en2zh";
-  ws.current = {word:w, qtype, cloze};
+  ws.current = {word:w, qtype, cloze:null};
   ws.answered = false;
   $("sessionPhase").textContent = "📕 錯題複習（" + (ws.idx+1) + " / " + ws.queue.length +
     "）・答對一次就移出錯題本";
@@ -1407,11 +1649,6 @@ function renderWrongStep(){
     sp.addEventListener("click", ()=>speak(speakTextOf(w)));
     instruction.textContent = "看英文，選出正確的中文意思（鍵盤 1–4 也可作答）";
     body.append(wordEl, sp, instruction);
-  } else if(qtype === "cloze"){
-    const sent = document.createElement("div"); sent.className = "prompt-zh";
-    sent.style.fontSize = "26px"; sent.textContent = cloze.text;
-    instruction.textContent = "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）";
-    body.append(sent, instruction);
   } else {
     const zh = document.createElement("div"); zh.className = "prompt-zh"; zh.textContent = w.zh;
     instruction.textContent = "看中文，選出正確的英文單字（鍵盤 1–4 也可作答）";
@@ -1447,19 +1684,16 @@ function answerWrong(btn, opt, options){
     else if(b === btn) b.classList.add("wrong");
   });
   const fb = $("sessionFeedback"); fb.style.whiteSpace = "pre-line";
-  const clozeNote = qtype === "cloze" && w.ex ?
-    "\n" + w.ex + (w.exZh ? "（" + w.exZh + "）" : "") : "";
   fb.textContent = correct ?
-    "🎉 答對了！" + w.w + " = " + w.zh + "（已從錯題本移除 ✅）" + clozeNote :
-    "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + "（等一下會再考一次）" + clozeNote;
+    "🎉 答對了！" + w.w + " = " + w.zh + "（已從錯題本移除 ✅）" :
+    "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + "（等一下會再考一次）";
   fb.className = "feedback " + (correct ? "ok" : "no");
   if(qtype === "zh2en") speak(speakTextOf(w));
-  else if(qtype === "cloze" && w.ex) speak(w.ex);
   clearTimeout(sessionAutoTimer);
   const thisWs = ws;
   sessionAutoTimer = setTimeout(()=>{
     if(wrongSession === thisWs){ ws.idx++; renderWrongStep(); }
-  }, qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
+  }, correct ? 800 : 1800);
 }
 function finishWrongReview(){
   const ws = wrongSession;
@@ -1483,7 +1717,7 @@ function finishWrongReview(){
 }
 
 /* ----- 播種／澆水 session：先認識 2 個字 → 馬上小測驗 → 滾動加入新字 → 總複習 ----- */
-const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen", "cloze"];
+const Q_TYPES = ["en2zh", "zh2en", "listen", "zh2listen"]; /* 例句填空改為獨立測驗，果園不出挖空 */
 function startSession(plot, chain){
   const info = plotInfo(plot);
   const words = plot.words.filter(w=>!mastered.has(keyOf(w.w)));
@@ -1519,6 +1753,7 @@ function startSession(plot, chain){
   if(mode === "water" && !chain)
     chain = {total:Math.max(1, duePlots().length), done:0, firstTotal:0, firstCorrect:0};
   session = {plot, mode, words, steps, idx:0, firstTotal:0, firstCorrect:0, finished:false,
+    todayTask: !!(chain && chain.todayTask),
     chain: mode === "water" ? chain : null};
   $("orchardHome").style.display = "none";
   $("sessionArea").style.display = "";
@@ -1620,11 +1855,6 @@ function renderStep(){
     return;
   }
   /* quiz step */
-  if(step.qtype === "cloze"){
-    step.cloze = clozeText(w);
-    if(!step.cloze) step.qtype = "en2zh";   /* 無例句/找不到變形：改出其他題型，不出現挖空失敗的題目 */
-    body.dataset.qtype = step.qtype;
-  }
   const instruction = document.createElement("p");
   instruction.style.cssText = "color:var(--muted);margin:14px 0 0";
   if(step.qtype === "en2zh"){
@@ -1644,11 +1874,6 @@ function renderStep(){
         "（" + step.familyOf.zh + "）是同一家人";
       body.appendChild(fhint);
     }
-  } else if(step.qtype === "cloze"){
-    const sent = document.createElement("div"); sent.className = "prompt-zh";
-    sent.style.fontSize = "26px"; sent.textContent = step.cloze.text;
-    instruction.textContent = "例句挖空：選出最適合填入空格的單字／片語（鍵盤 1–4 也可作答）";
-    body.append(sent, instruction);
   } else if(step.qtype === "zh2en"){
     const zh = document.createElement("div"); zh.className = "prompt-zh"; zh.textContent = w.zh;
     const pos = document.createElement("div"); pos.className = "phonetic"; pos.textContent = w.pos || "";
@@ -1713,28 +1938,25 @@ function answerStep(btn, opt, options){
   });
   const fb = $("sessionFeedback");
   const famNote = step.familyOf && w.exZh ? "（" + w.exZh + "）" : "";
-  const clozeNote = step.qtype === "cloze" && w.ex ?
-    "\n" + w.ex + (w.exZh ? "（" + w.exZh + "）" : "") : "";
   fb.style.whiteSpace = "pre-line";
   if(correct){
-    fb.textContent = "🎉 答對了！" + w.w + " = " + w.zh + famNote + clozeNote;
+    fb.textContent = "🎉 答對了！" + w.w + " = " + w.zh + famNote;
     fb.className = "feedback ok";
   } else {
     fb.textContent = "❌ 答錯了，正確答案是：" + w.w + " = " + w.zh + famNote +
-      "（等一下會再考一次，已加入錯題本 📕）" + clozeNote;
+      "（等一下會再考一次，已加入錯題本 📕）";
     fb.className = "feedback no";
     session.steps.push({kind:"quiz", word:w, qtype:step.qtype, phase:"🔁 錯題重考", firstAttempt:false});
   }
   /* 看中文選英文：答完（不論對錯）在停留期間再播放一次正確單字的英文發音 */
   if(step.qtype === "zh2en") speak(speakTextOf(w));
-  else if(step.qtype === "cloze" && w.ex) speak(w.ex);
   $("sessionActions").innerHTML = "";
   /* 答完直接自動跳下一題，不用再按任何按鈕 */
   clearTimeout(sessionAutoTimer);
   const thisSession = session;
   sessionAutoTimer = setTimeout(()=>{
     if(session === thisSession && !session.finished) sessionNext();
-  }, step.qtype === "cloze" ? (correct ? 1600 : 2600) : (correct ? 800 : 1800));
+  }, correct ? 800 : 1800);
 }
 let sessionAutoTimer = null;
 function finishSession(){
@@ -1769,7 +1991,7 @@ function finishSession(){
           $("orchardLevel").value = sowPlot.level;
           selectedPlotId = sowPlot.id;
           session = null;
-          startSession(sowPlot);
+          startSession(sowPlot, {todayTask:!!chain.todayTask});
           return;
         }
       }
@@ -1808,7 +2030,15 @@ function finishSession(){
   const p = document.createElement("p"); p.style.color = "var(--muted)"; p.textContent = detail;
   body.append(h, p);
   const actions = $("sessionActions"); actions.innerHTML = "";
-  const nextPlot = mode === "water" ? null : (duePlots()[0] ||
+  /* 今日任務全部完成：不強迫地提示順便練 5 題例句填空（也可直接回果園） */
+  if(session.todayTask){
+    const clozeBtn = document.createElement("button"); clozeBtn.className = "btn";
+    clozeBtn.id = "todayClozeBtn";
+    clozeBtn.textContent = "📝 順便練 5 題例句填空";
+    clozeBtn.addEventListener("click", ()=>startClozeRun(5));
+    actions.appendChild(clozeBtn);
+  }
+  const nextPlot = (mode === "water" || session.todayTask) ? null : (duePlots()[0] ||
     plotsForLevel(plot.level).find(p=>plotInfo(p).stage === 0 && !plotInfo(p).allMastered));
   if(nextPlot){
     const nextBtn = document.createElement("button"); nextBtn.className = "btn primary";
@@ -1912,7 +2142,7 @@ function mergeWords(incoming){
     added++;
     if(mastered.has(k)) alreadyMastered++;
   }
-  if(added){ persist(); updateStats(); rebuildDeck(); renderCustomList(); }
+  if(added){ clozeCache.clear(); persist(); updateStats(); rebuildDeck(); renderCustomList(); }
   return {added, skipped, alreadyMastered};
 }
 function mergeReport(r){
@@ -2054,6 +2284,8 @@ $("restoreFile").addEventListener("change", e=>{
       if(data.settings) settings = Object.assign({autoSpeak:true}, data.settings);
       $("autoSpeakToggle").checked = !!settings.autoSpeak;
       persist(); updateStats(); rebuildDeck(); renderCustomList(); renderBin(); renderOrchard(); newQuiz();
+      clozeCache.clear(); clozeRetryQueue = []; clozeCurrent = null;
+      if(quizMode === "cloze") newClozeQuiz();
       $("backupResult").textContent = "✅ 進度已還原（已熟記 " + mastered.size + " 個、自訂單字 " + customWords.length + " 個）。";
     }catch(err){
       $("backupResult").textContent = "❌ 這不是有效的進度備份檔。";
@@ -2070,8 +2302,12 @@ document.addEventListener("keydown", e=>{
     if(e.code === "Space"){ e.preventDefault(); flipCard(); }
     else if(e.key === "ArrowRight") moveCard(1);
     else if(e.key === "ArrowLeft") moveCard(-1);
+  } else if(activeTab === "quiz" && quizMode === "cloze" && e.key === "Enter" && clozeAnswered){
+    e.preventDefault(); clozeNext();   /* 例句填空答後按 Enter 也可進下一題（順便練最後一題看結果） */
   } else if(activeTab === "quiz" && ["1","2","3","4"].includes(e.key)){
-    const btns = document.querySelectorAll((session || wrongSession) ? "#sessionOptions .option" : "#quizOptions .option");
+    const sel = quizMode === "cloze" ? "#clozeOptions .option" :
+      (session || wrongSession) ? "#sessionOptions .option" : "#quizOptions .option";
+    const btns = document.querySelectorAll(sel);
     const b = btns[Number(e.key)-1];
     if(b && !b.disabled) b.click();
   }
